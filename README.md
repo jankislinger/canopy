@@ -49,7 +49,9 @@ Each project workspace is a persistent tmux session rooted in that project's dir
 | `terminal` | A shell |
 | `git` | `lazygit` |
 
-Press `Enter` to switch to the selected project's last active window, creating its session if necessary. Press `s` to start a session without switching. While windows are opening, the project shows as starting; switching waits until every window has opened or failed. Window failures are reported, and Canopy still attempts to open the remaining windows.
+Press `Enter` to switch to the selected project's last active window, creating its session if necessary. Press `s` to start a stopped project without switching. While windows are opening, the project shows as starting; switching waits until every window has opened or failed. Window failures are reported, and Canopy still attempts to open the remaining windows.
+
+For a running project, press `s` to restore its default windows. Canopy recreates missing windows with the current project settings, and puts the four defaults in the order shown above, starting at the session’s tmux base index. If several windows have a default name, Canopy uses the one with the lowest index. Renamed windows and extra matches are kept as custom windows. Custom windows keep their relative order and shift only as needed to make room. Restore keeps you in Canopy and preserves the project’s active window and pane.
 
 Details shows the selected project's session status and windows, refreshed every second. Each window lists its tmux index, name, pane count, and active pane's command; `*` marks the active window. To open a particular window, press `o` followed by its displayed index from `0` to `9`. For example, `o1` opens window 1. These are actual tmux indices, including your configured starting index and gaps. This shortcut only opens existing windows. Press `Esc` to cancel the prefix.
 
