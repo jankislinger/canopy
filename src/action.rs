@@ -52,6 +52,10 @@ pub enum Action {
         path: std::path::PathBuf,
         result: Result<crate::backend::sessions::CreatedSession, String>,
     },
+    SessionRestored {
+        path: std::path::PathBuf,
+        result: crate::backend::sessions::RestoredSession,
+    },
     JustRecipesLoaded {
         generation: u64,
         path: std::path::PathBuf,

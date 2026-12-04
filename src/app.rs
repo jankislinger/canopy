@@ -4,7 +4,7 @@ use crate::{
     backend::{Project, ProjectKind, Repository, git::GitStatus},
     backend::{
         commands::CommandKind,
-        sessions::{CreatedSession, Session, SessionBackend},
+        sessions::{CreatedSession, PreparedSession, Session, SessionBackend},
         update::{BuildInfo, UpdateInfo},
     },
     config::{DisplayMode, Settings},
@@ -216,6 +216,22 @@ impl CommandPopup {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionWork {
+    Open,
+    Start,
+    Restore,
+}
+
+impl SessionWork {
+    pub fn status(self) -> &'static str {
+        match self {
+            Self::Open | Self::Start => "starting",
+            Self::Restore => "restoring",
+        }
+    }
+}
+
 pub struct AppState {
     pub repositories: Vec<Repository>,
     pub home: PathBuf,
@@ -233,9 +249,7 @@ pub struct AppState {
     pub spinner: usize,
     pub status: String,
     pub sessions: Vec<Session>,
-    /// Projects whose windows are still opening. The value is whether Enter should
-    /// switch once every window has been opened or has failed.
-    pub starting: HashMap<PathBuf, bool>,
+    pub session_work: HashMap<PathBuf, SessionWork>,
     pub open_window_pending: bool,
     pub session_backend: SessionBackend,
     pub confirmation: Option<Confirmation>,
@@ -285,7 +299,7 @@ impl AppState {
             spinner: 0,
             status: String::new(),
             sessions: Vec::new(),
-            starting: HashMap::new(),
+            session_work: HashMap::new(),
             open_window_pending: false,
             session_backend,
             confirmation: None,
@@ -600,7 +614,23 @@ impl AppState {
                 }
             }
             Action::SessionStartFinished { path, result } => {
+                if result.is_err() {
+                    self.sessions_refresh_pending = false;
+                    self.request_sessions_refresh(tx.clone());
+                }
                 self.finish_session_start(path, result)
+            }
+            Action::SessionRestored { path, result } => {
+                self.session_work.remove(&path);
+                self.sessions_refresh_pending = false;
+                self.request_sessions_refresh(tx.clone());
+                self.status = if !result.errors.is_empty() {
+                    format!("Restore incomplete for {}. {}", result.name, result.errors.join(". "))
+                } else if result.changed {
+                    format!("Restored windows for {}", result.name)
+                } else {
+                    format!("{} already has the default window layout", result.name)
+                };
             }
             Action::JustRecipesLoaded { generation, path, result } => {
                 if let Some(prompt) = self.recipe_prompt.as_mut()
@@ -832,7 +862,8 @@ impl AppState {
                 | Action::UpdateChecked { .. }
                 | Action::CommandOutput { .. }
                 | Action::CommandFinished { .. }
-                | Action::SessionStartFinished { .. } => {}
+                | Action::SessionStartFinished { .. }
+                | Action::SessionRestored { .. } => {}
                 _ => {
                     self.open_window_pending = false;
                     self.status.clear();
@@ -841,8 +872,8 @@ impl AppState {
         }
         match action {
             Action::OpenWindowPrefix => {
-                if self.starting.contains_key(&self.selected) {
-                    self.status = "Session is still starting".into();
+                if let Some(work) = self.session_work.get(&self.selected) {
+                    self.status = format!("Session is still {}", work.status());
                 } else if self.selected_session().is_some() {
                     self.open_window_pending = true;
                     self.status = "Open window: press tmux index 0–9 (Esc cancels)".into();
@@ -872,50 +903,62 @@ impl AppState {
         self.refresh_sessions();
     }
 
-    /// Opens the selected project's windows in the background.
-    ///
-    /// `switch` is remembered for when every window has been opened or has failed.
-    /// Enter and `s` do nothing while that work is still in progress. An existing
-    /// session is switched to immediately when `switch` is set.
+    /// Opens a project or starts or restores its session in the background.
     fn begin_session(&mut self, tx: Sender<Action>, switch: bool) {
         let Some(name) = self.selected_session_name() else {
             return;
         };
-        if self.starting.contains_key(&self.selected) {
+        if self.session_work.contains_key(&self.selected) {
             return;
         }
-        if self.sessions.iter().any(|session| session.name == name) {
-            if switch {
-                self.status = match self.session_backend.switch_to(&name) {
-                    Ok(()) => format!("Switched to {name}"),
-                    Err(error) => error.to_string(),
-                };
-                self.refresh_sessions();
-            } else {
-                self.status = format!("{name} is already running");
-            }
+        let running = self.sessions.iter().any(|session| session.name == name);
+        if switch && running {
+            self.status = match self.session_backend.switch_to(&name) {
+                Ok(()) => format!("Switched to {name}"),
+                Err(error) => error.to_string(),
+            };
+            self.refresh_sessions();
             return;
         }
-        self.starting.insert(self.selected.clone(), switch);
-        self.status = format!("Starting {name}");
+        let work = if switch {
+            SessionWork::Open
+        } else if running {
+            SessionWork::Restore
+        } else {
+            SessionWork::Start
+        };
+        self.session_work.insert(self.selected.clone(), work);
+        self.status =
+            if running { format!("Restoring {name}") } else { format!("Starting {name}") };
         let path = self.selected.clone();
-        let create_path = path.clone();
+        let project_path = path.clone();
         let backend = self.session_backend.clone();
         let editor = self.settings.editor_for(&path).to_owned();
         let agent = self.settings.agent_for(&path).to_owned();
         tokio::spawn(async move {
             let result = tokio::task::spawn_blocking(move || {
-                backend.create(&create_path, &editor, &agent).map_err(|error| error.to_string())
+                if switch {
+                    backend.create(&project_path, &editor, &agent).map(PreparedSession::Created)
+                } else {
+                    backend.start_or_restore(&project_path, &editor, &agent)
+                }
             })
             .await
             .map_err(|error| error.to_string())
-            .and_then(|result| result);
-            let _ = tx.send(Action::SessionStartFinished { path, result }).await;
+            .and_then(|result| result.map_err(|error| error.to_string()));
+            let action = match result {
+                Ok(PreparedSession::Restored(result)) => Action::SessionRestored { path, result },
+                Ok(PreparedSession::Created(created)) => {
+                    Action::SessionStartFinished { path, result: Ok(created) }
+                }
+                Err(error) => Action::SessionStartFinished { path, result: Err(error) },
+            };
+            let _ = tx.send(action).await;
         });
     }
 
     fn finish_session_start(&mut self, path: PathBuf, result: Result<CreatedSession, String>) {
-        let switch = self.starting.remove(&path).unwrap_or(false);
+        let switch = self.session_work.remove(&path) == Some(SessionWork::Open);
         let created = match result {
             Ok(created) => created,
             Err(error) => {
@@ -951,6 +994,9 @@ impl AppState {
     }
 
     fn request_stop_session(&mut self) {
+        if self.session_work.contains_key(&self.selected) {
+            return;
+        }
         if let Some(name) = self.selected_session_name()
             && self.sessions.iter().any(|session| session.name == name)
         {
@@ -1117,7 +1163,7 @@ impl AppState {
         let index = self.active_sessions.as_ref().map(|popup| popup.selected).unwrap_or(0);
         let path =
             self.active_session_projects().into_iter().nth(index).map(|project| project.path);
-        if path.as_ref().is_some_and(|path| self.starting.contains_key(path)) {
+        if path.as_ref().is_some_and(|path| self.session_work.contains_key(path)) {
             return;
         }
         self.active_sessions = None;
@@ -2176,12 +2222,12 @@ mod tests {
             working_directory: repository.clone(),
             windows: Vec::new(),
         });
-        state.starting.insert(repository, true);
+        state.session_work.insert(repository, SessionWork::Open);
         state.status = "Starting my-repo".into();
         let (tx, _rx) = tokio::sync::mpsc::channel(1);
         state.begin_session(tx.clone(), true);
         assert_eq!(state.status, "Starting my-repo");
-        assert!(state.starting.values().any(|switch| *switch));
+        assert!(state.session_work.values().any(|work| *work == SessionWork::Open));
         state.open_active_sessions();
         state.handle_active_sessions_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), tx);
         assert!(state.active_sessions.is_some());
@@ -2207,7 +2253,7 @@ mod tests {
             working_directory: repository.clone(),
             windows: Vec::new(),
         });
-        state.starting.insert(repository.clone(), true);
+        state.session_work.insert(repository.clone(), SessionWork::Open);
         let (tx, _rx) = tokio::sync::mpsc::channel(1);
         state
             .handle_background_action(
@@ -2221,7 +2267,7 @@ mod tests {
                 tx,
             )
             .unwrap();
-        assert!(!state.starting.contains_key(&repository));
+        assert!(!state.session_work.contains_key(&repository));
         assert!(state.status.contains("my-repo failed to open window agent: timed out"));
         assert!(
             state.status.contains(';'),
@@ -2272,15 +2318,16 @@ mod tests {
         state.selected = project.clone();
         let (tx, mut rx) = tokio::sync::mpsc::channel(4);
         state.begin_session(tx.clone(), true);
-        assert_eq!(state.starting.get(&project), Some(&true));
+        assert_eq!(state.session_work.get(&project), Some(&SessionWork::Open));
         let status = state.status.clone();
         state.begin_session(tx.clone(), true);
+        state.begin_session(tx.clone(), false);
         assert_eq!(state.status, status);
-        assert_eq!(state.starting.len(), 1);
+        assert_eq!(state.session_work.len(), 1);
         let action =
             tokio::time::timeout(Duration::from_secs(2), rx.recv()).await.unwrap().unwrap();
         state.handle_background_action(action, tx).unwrap();
-        assert!(!state.starting.contains_key(&project));
+        assert!(!state.session_work.contains_key(&project));
         let project_name = project.file_name().unwrap().to_string_lossy();
         assert!(state.status.contains(&format!("{project_name} failed to open window agent")));
         let recorded = fs::read_to_string(&log).unwrap();

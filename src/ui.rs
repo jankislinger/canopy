@@ -1,5 +1,5 @@
 use crate::{
-    app::{AppState, Confirmation},
+    app::{AppState, Confirmation, SessionWork},
     backend::{ProjectKind, sessions::Session, update::BuildInfo},
 };
 use ansi_to_tui::IntoText;
@@ -62,9 +62,16 @@ fn commands_block(s: &AppState) -> Block<'static> {
     block.title(Line::from(hint).right_aligned().style(Style::default().fg(Color::Yellow)))
 }
 
-fn session_status(starting: bool, session: Option<&Session>, compact: bool) -> &'static str {
-    if starting {
-        return if compact { "◐" } else { "◐  starting" };
+fn session_status(
+    work: Option<SessionWork>,
+    session: Option<&Session>,
+    compact: bool,
+) -> &'static str {
+    match work {
+        Some(_) if compact => return "◐",
+        Some(SessionWork::Restore) => return "◐ restoring",
+        Some(SessionWork::Open | SessionWork::Start) => return "◐  starting",
+        None => {}
     }
     match session {
         Some(_) if compact => "●",
@@ -121,7 +128,7 @@ pub fn draw(f: &mut ratatui::Frame, s: &mut AppState) {
                 .map(|_| {
                     let name = Session::name_for_path(&r.path);
                     session_status(
-                        s.starting.contains_key(&r.path),
+                        s.session_work.get(&r.path).copied(),
                         s.sessions.iter().find(|session| session.name == name),
                         compact_status,
                     )
@@ -183,7 +190,7 @@ pub fn draw(f: &mut ratatui::Frame, s: &mut AppState) {
     f.render_widget(details(s), p[1]);
     f.render_widget(
         Paragraph::new(vec![
-            Line::from("Enter: switch  o0–9: window  s: start  x: stop"),
+            Line::from("Enter: switch  o0–9: window  s: start/restore  x: stop"),
             Line::from("t: test  l: lint  :: Just  r: refresh  H: hidden"),
             Line::from("/: find  a: sessions  Esc: close popup  q: quit"),
             Line::from(if s.confirmation.is_some() { "Confirm stop: y/n" } else { &s.status }),
@@ -380,8 +387,8 @@ fn draw_active_sessions(f: &mut ratatui::Frame, s: &AppState) {
                     1 => "1 window".to_owned(),
                     count => format!("{count} windows"),
                 };
-                let status = if s.starting.contains_key(&project.path) {
-                    "starting".to_owned()
+                let status = if let Some(work) = s.session_work.get(&project.path) {
+                    work.status().to_owned()
                 } else if project.attached_clients > 0 {
                     format!("attached ({})", project.attached_clients)
                 } else {
@@ -528,14 +535,14 @@ fn details(s: &AppState) -> Paragraph<'_> {
     } else {
         lines.push(Line::from("Not in a Git repository"));
     }
-    let starting = s.starting.contains_key(&s.selected);
-    if starting || s.selected_session().is_some() {
+    let work = s.session_work.get(&s.selected);
+    if work.is_some() || s.selected_session().is_some() {
         let session = s.selected_session();
         let name = session
             .map(|session| session.name.clone())
             .unwrap_or_else(|| Session::name_for_path(&s.selected));
-        let session_state = if starting {
-            "starting".to_owned()
+        let session_state = if let Some(work) = work {
+            work.status().to_owned()
         } else if session.is_some_and(|session| session.attached_clients > 0) {
             format!("attached ({} clients)", session.unwrap().attached_clients)
         } else {
@@ -591,7 +598,7 @@ fn centered_rect(
 mod tests {
     use super::{details, draw};
     use crate::{
-        app::AppState,
+        app::{AppState, SessionWork},
         backend::{
             Project, ProjectKind, Repository,
             git::{GitCommit, GitStatus, WorkingTree},
@@ -622,7 +629,7 @@ mod tests {
             spinner: 0,
             status: String::new(),
             sessions: Vec::new(),
-            starting: HashMap::new(),
+            session_work: HashMap::new(),
             open_window_pending: false,
             session_backend: SessionBackend::default(),
             confirmation: None,
@@ -821,7 +828,7 @@ mod tests {
                 working_directory: state.selected.clone(),
             }],
         });
-        state.starting.insert(state.selected.clone(), true);
+        state.session_work.insert(state.selected.clone(), SessionWork::Open);
         state.active_sessions = Some(ActiveSessions { selected: 0 });
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
         terminal.draw(|frame| draw(frame, &mut state)).unwrap();
