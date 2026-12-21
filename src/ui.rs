@@ -203,7 +203,10 @@ pub fn draw(f: &mut ratatui::Frame, s: &mut AppState) {
         f.render_widget(Clear, popup);
         f.render_widget(
             Paragraph::new(vec![
-                Line::from("Stop the selected tmux session?"),
+                Line::from(format!(
+                    "Stop the selected {} session?",
+                    s.session_backend.multiplexer().label()
+                )),
                 Line::from(path.display().to_string()),
                 Line::from("[y] confirm    [n/Esc] cancel"),
             ])
@@ -344,9 +347,9 @@ pub fn draw(f: &mut ratatui::Frame, s: &mut AppState) {
         let area = centered_rect(70, 9, f.area());
         f.render_widget(Clear, area);
         f.render_widget(
-            Paragraph::new("Canopy was started outside tmux.\n\nSwitching to project sessions requires tmux.\nStart Canopy inside tmux, for example: tmux new-session canopy\n\nEnter/Esc: dismiss    q: quit")
+            Paragraph::new("Canopy was started outside tmux or rex.\n\nSwitching to project sessions requires tmux or rex.\nStart Canopy inside tmux (e.g. tmux new-session canopy) or inside a Rex terminal.\n\nEnter/Esc: dismiss    q: quit")
                 .wrap(ratatui::widgets::Wrap { trim: false })
-                .block(Block::bordered().title("Warning: outside tmux")
+                .block(Block::bordered().title("Warning: outside tmux / rex")
                     .border_style(Style::default().fg(Color::Yellow))),
             area,
         );
@@ -549,7 +552,10 @@ fn details(s: &AppState) -> Paragraph<'_> {
             "running".into()
         };
         lines.push(Line::from(""));
-        lines.push(Line::from(format!("tmux: {name} · {session_state}")));
+        lines.push(Line::from(format!(
+            "{}: {name} · {session_state}",
+            s.session_backend.multiplexer().label()
+        )));
         for window in session.map(|session| session.windows.as_slice()).unwrap_or(&[]) {
             lines.push(Line::from(vec![
                 Span::styled(

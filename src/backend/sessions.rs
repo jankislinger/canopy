@@ -1,5 +1,6 @@
+use serde::Deserialize;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     io::Read,
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -8,6 +9,73 @@ use std::{
 
 const WINDOW_LIST_FORMAT: &str = "#{session_name}\t#{window_index}\t#{window_id}\t#{window_active}\t#{window_panes}\t#{pane_current_command}\t#{window_name}\t#{pane_current_path}";
 const DEFAULT_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Supported terminal multiplexers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Multiplexer {
+    #[default]
+    Tmux,
+    Rex,
+}
+
+impl Multiplexer {
+    /// Detects the active multiplexer from the current process environment.
+    pub fn detect() -> Option<Self> {
+        if std::env::var_os("TMUX").is_some() {
+            Some(Self::Tmux)
+        } else if std::env::var_os("REX_BLOCK").is_some() {
+            Some(Self::Rex)
+        } else {
+            None
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Tmux => "tmux",
+            Self::Rex => "rex",
+        }
+    }
+
+    /// Resolves the multiplexer executable, preferring Superlogical Rex over
+    /// unrelated `rex` binaries (such as Perl Rex in Homebrew) on `PATH`.
+    pub fn resolve_executable(self) -> PathBuf {
+        match self {
+            Self::Tmux => PathBuf::from("tmux"),
+            Self::Rex => resolve_rex_executable(),
+        }
+    }
+}
+
+fn resolve_rex_executable() -> PathBuf {
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let candidate = dir.join("rex");
+            let text = candidate.to_string_lossy();
+            if (text.contains("superlogical")
+                || text.contains("Rex Server")
+                || text.contains("Rex.app"))
+                && candidate.is_file()
+            {
+                return candidate;
+            }
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let app_support = PathBuf::from(home).join(
+            "Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex",
+        );
+        if app_support.is_file() {
+            return app_support;
+        }
+    }
+    let app_bundle =
+        PathBuf::from("/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex");
+    if app_bundle.is_file() {
+        return app_bundle;
+    }
+    PathBuf::from("rex")
+}
 
 /// A tmux session known to the local tmux server.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -50,22 +118,25 @@ pub enum PreparedSession {
     Restored(RestoredSession),
 }
 
-/// Errors returned by the tmux session backend.
+/// Errors returned by the session backend.
 #[derive(Debug, thiserror::Error)]
 pub enum SessionError {
-    #[error("tmux is not available: {0}")]
+    #[error("multiplexer is not available: {0}")]
     Unavailable(String),
-    #[error("tmux command failed: {0}")]
+    #[error("multiplexer command failed: {0}")]
     Command(String),
     #[error("cannot switch tmux sessions because the application is not running inside tmux")]
     OutsideTmux,
-    #[error("invalid tmux session listing: {0}")]
+    #[error("cannot switch rex sessions because the application is not running inside rex")]
+    OutsideRex,
+    #[error("invalid session listing: {0}")]
     InvalidListing(String),
 }
 
-/// Provides operations against the local tmux server.
+/// Provides operations against the local tmux or rex server.
 #[derive(Clone, Debug)]
 pub struct SessionBackend {
+    multiplexer: Multiplexer,
     executable: PathBuf,
     command_timeout: Duration,
 }
@@ -77,9 +148,28 @@ impl Default for SessionBackend {
 }
 
 impl SessionBackend {
-    /// Creates a backend using the supplied tmux executable.
+    /// Creates a tmux backend using the supplied executable.
     pub fn new(executable: impl Into<PathBuf>) -> Self {
-        Self { executable: executable.into(), command_timeout: DEFAULT_COMMAND_TIMEOUT }
+        Self::new_with_multiplexer(Multiplexer::Tmux, executable)
+    }
+
+    /// Creates a backend for the given multiplexer using its resolved executable.
+    pub fn for_multiplexer(multiplexer: Multiplexer) -> Self {
+        Self::new_with_multiplexer(multiplexer, multiplexer.resolve_executable())
+    }
+
+    /// Creates a backend for the given multiplexer using the supplied executable.
+    pub fn new_with_multiplexer(multiplexer: Multiplexer, executable: impl Into<PathBuf>) -> Self {
+        Self {
+            multiplexer,
+            executable: executable.into(),
+            command_timeout: DEFAULT_COMMAND_TIMEOUT,
+        }
+    }
+
+    /// Returns the multiplexer targeted by this backend.
+    pub fn multiplexer(&self) -> Multiplexer {
+        self.multiplexer
     }
 
     /// Overrides how long each tmux command may run before it fails.
@@ -89,8 +179,15 @@ impl SessionBackend {
         self
     }
 
-    /// Lists sessions currently known to the tmux server.
+    /// Lists sessions currently known to the multiplexer server.
     pub fn list(&self) -> Result<Vec<Session>, SessionError> {
+        match self.multiplexer {
+            Multiplexer::Tmux => self.tmux_list(),
+            Multiplexer::Rex => self.rex_list(),
+        }
+    }
+
+    fn tmux_list(&self) -> Result<Vec<Session>, SessionError> {
         let output = self.list_sessions("#{session_name}\t#{session_attached}\t#{session_path}")?;
         let mut sessions = Session::parse_listing(&output)?;
         if !sessions.is_empty() {
@@ -110,11 +207,23 @@ impl SessionBackend {
 
     /// Creates a detached project session rooted at `project_path`.
     ///
-    /// The first two tmux windows run the supplied editor and agent commands,
+    /// The first two windows run the supplied editor and agent commands,
     /// followed by a shell window and a `git` window running `lazygit`. A failed
     /// or timed-out window is recorded and the remaining windows are still opened.
     /// The session is ready only after every window has been attempted.
     pub fn create(
+        &self,
+        project_path: &Path,
+        editor_command: &str,
+        agent_command: &str,
+    ) -> Result<CreatedSession, SessionError> {
+        match self.multiplexer {
+            Multiplexer::Tmux => self.tmux_create(project_path, editor_command, agent_command),
+            Multiplexer::Rex => self.rex_create(project_path, editor_command, agent_command),
+        }
+    }
+
+    fn tmux_create(
         &self,
         project_path: &Path,
         editor_command: &str,
@@ -162,6 +271,22 @@ impl SessionBackend {
 
     /// Starts a stopped project or repairs its running session without switching clients.
     pub fn start_or_restore(
+        &self,
+        project_path: &Path,
+        editor_command: &str,
+        agent_command: &str,
+    ) -> Result<PreparedSession, SessionError> {
+        match self.multiplexer {
+            Multiplexer::Tmux => {
+                self.tmux_start_or_restore(project_path, editor_command, agent_command)
+            }
+            Multiplexer::Rex => {
+                self.rex_start_or_restore(project_path, editor_command, agent_command)
+            }
+        }
+    }
+
+    fn tmux_start_or_restore(
         &self,
         project_path: &Path,
         editor_command: &str,
@@ -370,11 +495,20 @@ impl SessionBackend {
 
     /// Switches to the exact session, preserving its active window and pane.
     pub fn switch_to(&self, session_name: &str) -> Result<(), SessionError> {
-        if std::env::var_os("TMUX").is_none() {
-            return Err(SessionError::OutsideTmux);
+        match self.multiplexer {
+            Multiplexer::Tmux => {
+                if std::env::var_os("TMUX").is_none() {
+                    return Err(SessionError::OutsideTmux);
+                }
+                self.command_owned(vec![
+                    "switch-client".into(),
+                    "-t".into(),
+                    format!("={session_name}"),
+                ])
+                .map(|_| ())
+            }
+            Multiplexer::Rex => self.rex_switch_to(session_name, None),
         }
-        self.command_owned(vec!["switch-client".into(), "-t".into(), format!("={session_name}")])
-            .map(|_| ())
     }
 
     /// Switches the current client to a specific window in an exact session.
@@ -383,33 +517,387 @@ impl SessionBackend {
         session_name: &str,
         window_id: &str,
     ) -> Result<(), SessionError> {
-        if std::env::var_os("TMUX").is_none() {
-            return Err(SessionError::OutsideTmux);
+        match self.multiplexer {
+            Multiplexer::Tmux => {
+                if std::env::var_os("TMUX").is_none() {
+                    return Err(SessionError::OutsideTmux);
+                }
+                self.command_owned(vec![
+                    "switch-client".into(),
+                    "-t".into(),
+                    format!("={session_name}:{window_id}"),
+                ])
+                .map(|_| ())
+            }
+            Multiplexer::Rex => self.rex_switch_to(session_name, Some(window_id)),
         }
-        self.command_owned(vec![
-            "switch-client".into(),
-            "-t".into(),
-            format!("={session_name}:{window_id}"),
-        ])
-        .map(|_| ())
     }
 
-    /// Stops and removes a tmux session.
+    /// Stops and removes a session.
     pub fn stop(&self, session_name: &str) -> Result<(), SessionError> {
-        self.command_owned(vec!["kill-session".into(), "-t".into(), session_name.into()])
-            .map(|_| ())
+        match self.multiplexer {
+            Multiplexer::Tmux => self
+                .command_owned(vec!["kill-session".into(), "-t".into(), session_name.into()])
+                .map(|_| ()),
+            Multiplexer::Rex => {
+                let session_id = self.rex_session_id(session_name)?;
+                self.command_owned(vec!["session".into(), "kill".into(), session_id]).map(|_| ())
+            }
+        }
     }
 
     /// Names the current window `canopy` and, when the only session is the
-    /// default unnamed `0`, renames that session to `main`.
+    /// default unnamed one, renames that session to `main`.
     pub fn prepare_host_session(&self) -> Result<(), SessionError> {
-        if std::env::var_os("TMUX").is_none() {
-            return Err(SessionError::OutsideTmux);
+        match self.multiplexer {
+            Multiplexer::Tmux => {
+                if std::env::var_os("TMUX").is_none() {
+                    return Err(SessionError::OutsideTmux);
+                }
+                self.command(["rename-window", "canopy"])?;
+                let sessions = self.list()?;
+                if sessions.len() == 1 && sessions[0].name == "0" {
+                    self.command(["rename-session", "-t", "=0", "main"])?;
+                }
+                Ok(())
+            }
+            Multiplexer::Rex => self.rex_prepare_host_session(),
         }
-        self.command(["rename-window", "canopy"])?;
-        let sessions = self.list()?;
-        if sessions.len() == 1 && sessions[0].name == "0" {
-            self.command(["rename-session", "-t", "=0", "main"])?;
+    }
+
+    fn rex_list_sessions(&self) -> Result<Vec<RexSessionInfo>, SessionError> {
+        let output = self.command(["session", "ls", "--json"])?;
+        let parsed: RexSessionList = serde_json::from_str(&output)
+            .map_err(|error| SessionError::InvalidListing(error.to_string()))?;
+        Ok(parsed.sessions)
+    }
+
+    fn rex_attached_client_counts(&self) -> Result<HashMap<String, usize>, SessionError> {
+        let output = self.command(["client", "ls", "--json"])?;
+        let parsed: RexClientList = serde_json::from_str(&output)
+            .map_err(|error| SessionError::InvalidListing(error.to_string()))?;
+        let mut counts = HashMap::new();
+        for client in parsed.clients {
+            if client.info.and_then(|info| info.kind).as_deref() == Some("app") {
+                for session_id in client.session_ids {
+                    *counts.entry(session_id).or_insert(0) += 1;
+                }
+            }
+        }
+        Ok(counts)
+    }
+
+    fn rex_session_windows(&self, session_id: &str) -> Result<Vec<Window>, SessionError> {
+        let output = self.command(["window", "ls", "-s", session_id, "--json"])?;
+        let parsed: RexWindowList = serde_json::from_str(&output)
+            .map_err(|error| SessionError::InvalidListing(error.to_string()))?;
+        Ok(parsed
+            .windows
+            .into_iter()
+            .enumerate()
+            .map(|(index, window)| {
+                let active = parsed.active_window_id.as_deref() == Some(window.window_id.as_str());
+                let blocks: Vec<_> =
+                    window.layers.into_iter().flat_map(|layer| layer.blocks).collect();
+                let pane_count = blocks.len();
+                let command = window
+                    .focused_block_id
+                    .as_deref()
+                    .and_then(|focused| {
+                        blocks.iter().find(|block| block.block_id == focused).map(|b| &b.label)
+                    })
+                    .or_else(|| blocks.first().map(|block| &block.label))
+                    .cloned()
+                    .unwrap_or_default();
+                Window {
+                    index: index + 1,
+                    id: window.window_id,
+                    name: window.label,
+                    active,
+                    pane_count,
+                    command,
+                    working_directory: PathBuf::new(),
+                }
+            })
+            .collect())
+    }
+
+    fn rex_list(&self) -> Result<Vec<Session>, SessionError> {
+        let raw_sessions = self.rex_list_sessions()?;
+        let attached = if raw_sessions.is_empty() {
+            HashMap::new()
+        } else {
+            self.rex_attached_client_counts().unwrap_or_default()
+        };
+        let mut sessions = Vec::with_capacity(raw_sessions.len());
+        for raw in raw_sessions {
+            let windows = self.rex_session_windows(&raw.session_id)?;
+            sessions.push(Session {
+                name: raw.label,
+                attached_clients: attached.get(&raw.session_id).copied().unwrap_or(0),
+                working_directory: PathBuf::new(),
+                windows,
+            });
+        }
+        Ok(sessions)
+    }
+
+    fn rex_session_id(&self, session_name: &str) -> Result<String, SessionError> {
+        let sessions = self.rex_list_sessions()?;
+        sessions
+            .into_iter()
+            .find(|session| session.label == session_name)
+            .map(|session| session.session_id)
+            .ok_or_else(|| SessionError::Command(format!("can't find session: {session_name}")))
+    }
+
+    fn rex_create(
+        &self,
+        project_path: &Path,
+        editor_command: &str,
+        agent_command: &str,
+    ) -> Result<CreatedSession, SessionError> {
+        let path = project_path.canonicalize().map_err(|error| {
+            SessionError::Command(format!("cannot resolve {}: {error}", project_path.display()))
+        })?;
+        let name = Session::name_for_path(&path);
+        if self.rex_list_sessions()?.iter().any(|session| session.label == name) {
+            return Err(SessionError::Command(format!("duplicate session: {name}")));
+        }
+        let project = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned();
+        let directory = path.display().to_string();
+        let mut errors = Vec::new();
+        let mut session_id: Option<String> = None;
+
+        for (index, (window, command)) in
+            default_windows(editor_command, agent_command).into_iter().enumerate()
+        {
+            if index == 0 {
+                let mut args = vec![
+                    "session".into(),
+                    "new".into(),
+                    name.clone(),
+                    "--window".into(),
+                    window.into(),
+                    "-c".into(),
+                    directory.clone(),
+                    "--json".into(),
+                ];
+                append_rex_command(&mut args, command);
+                match self.command_owned(args) {
+                    Ok(output) => {
+                        let created: RexCreatedSession = serde_json::from_str(&output)
+                            .map_err(|error| SessionError::InvalidListing(error.to_string()))?;
+                        session_id = Some(created.session_id);
+                    }
+                    Err(error) => {
+                        errors.push(format!(
+                            "{project} failed to open window {window}: {}",
+                            failure_reason(&error)
+                        ));
+                    }
+                }
+            } else if let Some(ref sid) = session_id {
+                let mut args = vec![
+                    "window".into(),
+                    "new".into(),
+                    "-s".into(),
+                    sid.clone(),
+                    window.into(),
+                    "-c".into(),
+                    directory.clone(),
+                    "--focus=false".into(),
+                ];
+                append_rex_command(&mut args, command);
+                if let Err(error) = self.command_owned(args) {
+                    errors.push(format!(
+                        "{project} failed to open window {window}: {}",
+                        failure_reason(&error)
+                    ));
+                }
+            } else {
+                let mut args = vec![
+                    "session".into(),
+                    "new".into(),
+                    name.clone(),
+                    "--window".into(),
+                    window.into(),
+                    "-c".into(),
+                    directory.clone(),
+                    "--json".into(),
+                ];
+                append_rex_command(&mut args, command);
+                match self.command_owned(args) {
+                    Ok(output) => {
+                        let created: RexCreatedSession = serde_json::from_str(&output)
+                            .map_err(|error| SessionError::InvalidListing(error.to_string()))?;
+                        session_id = Some(created.session_id);
+                    }
+                    Err(error) => {
+                        errors.push(format!(
+                            "{project} failed to open window {window}: {}",
+                            failure_reason(&error)
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(CreatedSession { name, errors })
+    }
+
+    fn rex_start_or_restore(
+        &self,
+        project_path: &Path,
+        editor_command: &str,
+        agent_command: &str,
+    ) -> Result<PreparedSession, SessionError> {
+        let path = project_path.canonicalize().map_err(|error| {
+            SessionError::Command(format!("cannot resolve {}: {error}", project_path.display()))
+        })?;
+        let name = Session::name_for_path(&path);
+        let sessions = self.rex_list_sessions()?;
+        if let Some(session) = sessions.into_iter().find(|session| session.label == name) {
+            let defaults = default_windows(editor_command, agent_command);
+            Ok(PreparedSession::Restored(self.rex_restore(
+                &path,
+                name,
+                &session.session_id,
+                &defaults,
+            )?))
+        } else {
+            self.rex_create(&path, editor_command, agent_command).map(PreparedSession::Created)
+        }
+    }
+
+    fn rex_restore(
+        &self,
+        project_path: &Path,
+        name: String,
+        session_id: &str,
+        defaults: &[(&str, Option<&str>)],
+    ) -> Result<RestoredSession, SessionError> {
+        let original = self.rex_session_windows(session_id)?;
+        let active_id =
+            original.iter().find(|window| window.active).map(|window| window.id.clone());
+        let mut result = RestoredSession { name, changed: false, errors: Vec::new() };
+        let directory = project_path.to_string_lossy().into_owned();
+
+        // Track the target IDs for positions 1..=defaults.len()
+        let mut target_ids: Vec<(usize, String)> = Vec::new();
+        for (offset, &(window_name, command)) in defaults.iter().enumerate() {
+            let target_pos = offset + 1;
+            if let Some(existing) = original.iter().find(|window| window.name == window_name) {
+                target_ids.push((target_pos, existing.id.clone()));
+            } else {
+                let mut args = vec![
+                    "window".into(),
+                    "new".into(),
+                    "-s".into(),
+                    session_id.into(),
+                    window_name.into(),
+                    "-c".into(),
+                    directory.clone(),
+                    "--focus=false".into(),
+                    "--json".into(),
+                ];
+                append_rex_command(&mut args, command);
+                match self.command_owned(args) {
+                    Ok(output) => match serde_json::from_str::<RexCreatedWindow>(&output) {
+                        Ok(created) => {
+                            target_ids.push((target_pos, created.window_id));
+                            result.changed = true;
+                        }
+                        Err(_) => {
+                            result.errors.push(format!("could not verify window {window_name}"));
+                        }
+                    },
+                    Err(error) => {
+                        result.errors.push(format!(
+                            "failed to open window {window_name}: {}",
+                            failure_reason(&error)
+                        ));
+                    }
+                }
+            }
+        }
+
+        // Reorder each default window into its target 1-based position.
+        if let Ok(mut current) = self.rex_session_windows(session_id) {
+            for (target_pos, window_id) in &target_ids {
+                let current_pos = current
+                    .iter()
+                    .find(|window| &window.id == window_id)
+                    .map(|window| window.index);
+                if current_pos != Some(*target_pos) {
+                    match self.command([
+                        "window",
+                        "move",
+                        "-s",
+                        session_id,
+                        window_id,
+                        "--index",
+                        &target_pos.to_string(),
+                    ]) {
+                        Ok(_) => {
+                            result.changed = true;
+                            if let Ok(updated) = self.rex_session_windows(session_id) {
+                                current = updated;
+                            }
+                        }
+                        Err(error) => {
+                            result.errors.push(format!(
+                                "could not reorder windows: {}",
+                                failure_reason(&error)
+                            ));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(id) = active_id
+            && let Ok(windows) = self.rex_session_windows(session_id)
+            && windows.iter().any(|window| window.id == id && !window.active)
+            && let Err(error) = self.command(["window", "focus", "-s", session_id, &id])
+        {
+            result
+                .errors
+                .push(format!("could not restore the active window: {}", failure_reason(&error)));
+        }
+
+        Ok(result)
+    }
+
+    fn rex_switch_to(
+        &self,
+        session_name: &str,
+        window_id: Option<&str>,
+    ) -> Result<(), SessionError> {
+        if std::env::var_os("REX_BLOCK").is_none() {
+            return Err(SessionError::OutsideRex);
+        }
+        let session_id = self.rex_session_id(session_name)?;
+        let mut args =
+            vec!["do".into(), "session.select".into(), format!("session_id={session_id}")];
+        if let Some(wid) = window_id {
+            args.push(format!("window_id={wid}"));
+        }
+        self.command_owned(args).map(|_| ())
+    }
+
+    fn rex_prepare_host_session(&self) -> Result<(), SessionError> {
+        if std::env::var_os("REX_BLOCK").is_none() {
+            return Err(SessionError::OutsideRex);
+        }
+        self.command(["window", "rename", "canopy"])?;
+        let sessions = self.rex_list_sessions()?;
+        if sessions.len() == 1
+            && (sessions[0].label.is_empty()
+                || sessions[0].label == "0"
+                || sessions[0].label.starts_with("Session "))
+        {
+            self.command(["session", "rename", &sessions[0].session_id, "main"])?;
         }
         Ok(())
     }
@@ -472,6 +960,86 @@ fn window_args(name: &str, directory: &str, command: Option<&str>) -> Vec<String
     let mut args = vec!["-n".into(), name.into(), "-c".into(), directory.into()];
     args.extend(command.map(str::to_owned));
     args
+}
+
+fn append_rex_command(args: &mut Vec<String>, command: Option<&str>) {
+    if let Some(command) = command {
+        args.push("--".into());
+        args.push("sh".into());
+        args.push("-c".into());
+        args.push(command.into());
+    }
+}
+
+#[derive(Deserialize)]
+struct RexSessionList {
+    #[serde(default)]
+    sessions: Vec<RexSessionInfo>,
+}
+
+#[derive(Deserialize)]
+struct RexSessionInfo {
+    session_id: String,
+    #[serde(default)]
+    label: String,
+}
+
+#[derive(Deserialize)]
+struct RexCreatedSession {
+    session_id: String,
+}
+
+#[derive(Deserialize)]
+struct RexCreatedWindow {
+    window_id: String,
+}
+
+#[derive(Deserialize)]
+struct RexClientList {
+    #[serde(default)]
+    clients: Vec<RexClientInfo>,
+}
+
+#[derive(Deserialize)]
+struct RexClientInfo {
+    info: Option<RexClientDetails>,
+    #[serde(default)]
+    session_ids: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct RexClientDetails {
+    kind: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RexWindowList {
+    active_window_id: Option<String>,
+    #[serde(default)]
+    windows: Vec<RexWindowInfo>,
+}
+
+#[derive(Deserialize)]
+struct RexWindowInfo {
+    window_id: String,
+    #[serde(default)]
+    label: String,
+    focused_block_id: Option<String>,
+    #[serde(default)]
+    layers: Vec<RexLayerInfo>,
+}
+
+#[derive(Deserialize)]
+struct RexLayerInfo {
+    #[serde(default)]
+    blocks: Vec<RexBlockInfo>,
+}
+
+#[derive(Deserialize)]
+struct RexBlockInfo {
+    block_id: String,
+    #[serde(default)]
+    label: String,
 }
 
 fn failure_reason(error: &SessionError) -> String {
@@ -977,8 +1545,12 @@ exec tmux -S "$root/socket" -f /dev/null "$@"
             os::unix::fs::PermissionsExt,
             time::{SystemTime, UNIX_EPOCH},
         };
+        // Tests run in parallel, so a timestamp alone can name the same directory twice.
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let temp = std::env::temp_dir().join(format!(
-            "canopy-create-test-{}",
+            "canopy-create-test-{}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
         ));
         fs::create_dir_all(temp.join(".git")).unwrap();
@@ -1000,7 +1572,9 @@ exec tmux -S "$root/socket" -f /dev/null "$@"
         .unwrap();
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
         let created = SessionBackend::new(&executable)
-            .with_command_timeout(Duration::from_millis(200))
+            // The first exec of a freshly written script can take several hundred
+            // milliseconds on macOS while the system scans it.
+            .with_command_timeout(Duration::from_millis(1500))
             .create(&temp, "nvim", "codex")
             .unwrap();
         let recorded = fs::read_to_string(&log).unwrap_or_default();
@@ -1032,5 +1606,164 @@ exec tmux -S "$root/socket" -f /dev/null "$@"
             created.errors,
             vec![format!("{project} failed to open window agent: timed out")]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rex_lists_sessions_windows_and_attached_app_clients() {
+        use std::{
+            fs,
+            os::unix::fs::PermissionsExt,
+            time::{SystemTime, UNIX_EPOCH},
+        };
+        let temp = std::env::temp_dir().join(format!(
+            "canopy-rex-list-test-{}",
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        fs::create_dir_all(&temp).unwrap();
+        let executable = temp.join("rex");
+        fs::write(
+            &executable,
+            r#"#!/bin/sh
+case "$1 $2" in
+"session ls")
+  printf '{"sessions":[{"session_id":"session:1","label":"project"},{"session_id":"session:2","label":"other"}]}\n'
+  ;;
+"client ls")
+  printf '{"clients":[{"info":{"kind":"app"},"session_ids":["session:1"]},{"info":{"kind":"cli"},"session_ids":["session:1","session:2"]}]}\n'
+  ;;
+"window ls")
+  if [ "$4" = "session:1" ]; then
+    printf '{"active_window_id":"window:b","windows":[{"window_id":"window:a","label":"editor","focused_block_id":"block:1","layers":[{"blocks":[{"block_id":"block:1","label":"nvim"}]}]},{"window_id":"window:b","label":"agent","focused_block_id":"block:3","layers":[{"blocks":[{"block_id":"block:2","label":"sh"},{"block_id":"block:3","label":"codex"}]}]}]}\n'
+  else
+    printf '{"active_window_id":"window:c","windows":[{"window_id":"window:c","label":"terminal","layers":[{"blocks":[{"block_id":"block:4","label":"zsh"}]}]}]}\n'
+  fi
+  ;;
+*) exit 1 ;;
+esac
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let sessions =
+            SessionBackend::new_with_multiplexer(Multiplexer::Rex, executable).list().unwrap();
+        fs::remove_dir_all(temp).unwrap();
+
+        assert_eq!(sessions.len(), 2);
+        assert_eq!(sessions[0].name, "project");
+        assert_eq!(sessions[0].attached_clients, 1);
+        assert_eq!(sessions[0].windows.len(), 2);
+        assert_eq!(sessions[0].windows[0].index, 1);
+        assert_eq!(sessions[0].windows[0].name, "editor");
+        assert!(!sessions[0].windows[0].active);
+        assert_eq!(sessions[0].windows[0].pane_count, 1);
+        assert_eq!(sessions[0].windows[0].command, "nvim");
+        assert_eq!(sessions[0].windows[1].index, 2);
+        assert_eq!(sessions[0].windows[1].name, "agent");
+        assert!(sessions[0].windows[1].active);
+        assert_eq!(sessions[0].windows[1].pane_count, 2);
+        assert_eq!(sessions[0].windows[1].command, "codex");
+
+        assert_eq!(sessions[1].name, "other");
+        assert_eq!(sessions[1].attached_clients, 0);
+        assert_eq!(sessions[1].windows[0].index, 1);
+        assert!(sessions[1].windows[0].active);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rex_create_switch_stop_and_prepare_host_session() {
+        use std::{
+            fs,
+            os::unix::fs::PermissionsExt,
+            time::{SystemTime, UNIX_EPOCH},
+        };
+        const EXECUTABLE_ENV: &str = "CANOPY_TEST_REX_EXECUTABLE";
+        const PROJECT_ENV: &str = "CANOPY_TEST_REX_PROJECT";
+        if let Some(executable) = std::env::var_os(EXECUTABLE_ENV) {
+            let project = PathBuf::from(std::env::var_os(PROJECT_ENV).unwrap());
+            let backend = SessionBackend::new_with_multiplexer(Multiplexer::Rex, executable);
+            let created = backend.create(&project, "nvim", "codex").unwrap();
+            assert!(created.errors.is_empty(), "{:?}", created.errors);
+            backend.switch_to(&created.name).unwrap();
+            backend.switch_to_window(&created.name, "window:2").unwrap();
+            backend.stop(&created.name).unwrap();
+            backend.prepare_host_session().unwrap();
+            return;
+        }
+        let temp = std::env::temp_dir().join(format!(
+            "canopy-rex-ops-test-{}",
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let project = temp.join("my-repo");
+        fs::create_dir_all(project.join(".git")).unwrap();
+        let executable = temp.join("rex");
+        let log = temp.join("commands.log");
+        let created_flag = temp.join("created");
+        fs::write(
+            &executable,
+            format!(
+                r#"#!/bin/sh
+printf '%s\n' "$*" >> '{log}'
+case "$1 $2" in
+"session ls")
+  if [ -f '{created_flag}' ]; then
+    printf '{{"sessions":[{{"session_id":"session:abc","label":"my-repo"}}]}}\n'
+  else
+    printf '{{"sessions":[]}}\n'
+  fi
+  ;;
+"session new")
+  touch '{created_flag}'
+  printf '{{"session_id":"session:abc"}}\n'
+  ;;
+"window new"|"do session.select"|"session kill"|"window rename"|"session rename")
+  ;;
+*) exit 1 ;;
+esac
+"#,
+                log = log.display(),
+                created_flag = created_flag.display(),
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "backend::sessions::tests::rex_create_switch_stop_and_prepare_host_session",
+            ])
+            .env("REX_BLOCK", "block:host")
+            .env_remove("TMUX")
+            .env(EXECUTABLE_ENV, &executable)
+            .env(PROJECT_ENV, &project)
+            .output()
+            .unwrap();
+        let recorded = fs::read_to_string(&log).unwrap_or_default();
+        fs::remove_dir_all(temp).unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            recorded.lines().any(|line| line.starts_with("session new my-repo --window editor"))
+        );
+        assert!(recorded.lines().any(|line| line.starts_with("window new -s session:abc agent")));
+        assert!(
+            recorded.lines().any(|line| line.starts_with("window new -s session:abc terminal"))
+        );
+        assert!(recorded.lines().any(|line| line.starts_with("window new -s session:abc git")));
+        assert!(recorded.lines().any(|line| line == "do session.select session_id=session:abc"));
+        assert!(
+            recorded
+                .lines()
+                .any(|line| line == "do session.select session_id=session:abc window_id=window:2")
+        );
+        assert!(recorded.lines().any(|line| line == "session kill session:abc"));
+        assert!(recorded.lines().any(|line| line == "window rename canopy"));
     }
 }
