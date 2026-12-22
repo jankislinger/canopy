@@ -539,10 +539,7 @@ impl SessionBackend {
             Multiplexer::Tmux => self
                 .command_owned(vec!["kill-session".into(), "-t".into(), session_name.into()])
                 .map(|_| ()),
-            Multiplexer::Rex => {
-                let session_id = self.rex_session_id(session_name)?;
-                self.command_owned(vec!["session".into(), "kill".into(), session_id]).map(|_| ())
-            }
+            Multiplexer::Rex => self.rex_stop(session_name),
         }
     }
 
@@ -649,6 +646,51 @@ impl SessionBackend {
             .find(|session| session.label == session_name)
             .map(|session| session.session_id)
             .ok_or_else(|| SessionError::Command(format!("can't find session: {session_name}")))
+    }
+
+    /// Kills a Rex session and verifies it is gone, retrying transient failures.
+    ///
+    /// A single `session kill` can fail transiently (for example while the
+    /// server is busy or restarting), which would leave the session running
+    /// even though the user confirmed the stop. Retry a few times and only
+    /// report success once the session no longer appears in the listing.
+    fn rex_stop(&self, session_name: &str) -> Result<(), SessionError> {
+        const ATTEMPTS: usize = 3;
+        let mut last_error: Option<SessionError> = None;
+        for attempt in 0..ATTEMPTS {
+            if attempt > 0 {
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            match self.rex_session_id(session_name) {
+                Ok(session_id) => {
+                    match self.command_owned(vec!["session".into(), "kill".into(), session_id]) {
+                        Ok(_) => match self.rex_list_sessions() {
+                            Ok(sessions) if !sessions.iter().any(|s| s.label == session_name) => {
+                                return Ok(());
+                            }
+                            Ok(_) => {
+                                last_error = Some(SessionError::Command(format!(
+                                    "session {session_name} still exists after kill"
+                                )));
+                            }
+                            Err(error) => last_error = Some(error),
+                        },
+                        Err(error) => last_error = Some(error),
+                    }
+                }
+                // The session is already gone (for example a previous attempt
+                // killed it but verification failed): treat that as stopped.
+                Err(SessionError::Command(message))
+                    if message.starts_with("can't find session: ") && attempt > 0 =>
+                {
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Err(last_error.unwrap_or_else(|| {
+            SessionError::Command(format!("could not stop session {session_name}"))
+        }))
     }
 
     fn rex_create(
@@ -1724,7 +1766,10 @@ case "$1 $2" in
   touch '{created_flag}'
   printf '{{"session_id":"session:abc"}}\n'
   ;;
-"window new"|"window focus"|"do session.select"|"session kill"|"window rename"|"session rename")
+"session kill")
+  rm -f '{created_flag}'
+  ;;
+"window new"|"window focus"|"do session.select"|"window rename"|"session rename")
   ;;
 *) exit 1 ;;
 esac
@@ -1772,5 +1817,89 @@ esac
         );
         assert!(recorded.lines().any(|line| line == "session kill session:abc"));
         assert!(recorded.lines().any(|line| line == "window rename canopy"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rex_stop_retries_a_transient_kill_failure_and_verifies_the_session_is_gone() {
+        use std::{
+            fs,
+            os::unix::fs::PermissionsExt,
+            time::{SystemTime, UNIX_EPOCH},
+        };
+        let temp = std::env::temp_dir().join(format!(
+            "canopy-rex-stop-retry-test-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        fs::create_dir_all(&temp).unwrap();
+        let executable = temp.join("rex");
+        let killed = temp.join("killed");
+        let attempts = temp.join("attempts");
+        fs::write(
+            &executable,
+            format!(
+                r#"#!/bin/sh
+case "$1 $2" in
+"session ls")
+  if [ -f '{killed}' ]; then
+    printf '{{"sessions":[]}}\n'
+  else
+    printf '{{"sessions":[{{"session_id":"session:abc","label":"my-repo"}}]}}\n'
+  fi
+  ;;
+"session kill")
+  count=$(cat '{attempts}' 2>/dev/null || echo 0)
+  count=$((count + 1))
+  printf '%s' "$count" > '{attempts}'
+  if [ "$count" -lt 2 ]; then
+    echo 'transient failure' >&2
+    exit 1
+  fi
+  touch '{killed}'
+  ;;
+*) exit 1 ;;
+esac
+"#,
+                killed = killed.display(),
+                attempts = attempts.display(),
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let backend = SessionBackend::new_with_multiplexer(Multiplexer::Rex, &executable);
+        backend.stop("my-repo").unwrap();
+        assert_eq!(fs::read_to_string(&attempts).unwrap(), "2");
+
+        // A kill that always fails must surface an error after every retry.
+        let always = temp.join("rex-always-fails");
+        fs::write(
+            &always,
+            format!(
+                r#"#!/bin/sh
+case "$1 $2" in
+"session ls")
+  printf '{{"sessions":[{{"session_id":"session:abc","label":"my-repo"}}]}}\n'
+  ;;
+"session kill")
+  count=$(cat '{attempts}' 2>/dev/null || echo 0)
+  printf '%s' $((count + 1)) > '{attempts}'
+  echo 'still failing' >&2
+  exit 1
+  ;;
+*) exit 1 ;;
+esac
+"#,
+                attempts = attempts.display(),
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&always, fs::Permissions::from_mode(0o755)).unwrap();
+        let failing = SessionBackend::new_with_multiplexer(Multiplexer::Rex, &always);
+        assert!(matches!(failing.stop("my-repo"), Err(SessionError::Command(_))));
+        // Two attempts above plus three retries here.
+        assert_eq!(fs::read_to_string(&attempts).unwrap(), "5");
+        fs::remove_dir_all(temp).unwrap();
     }
 }
