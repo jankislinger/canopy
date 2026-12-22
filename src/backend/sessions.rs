@@ -742,6 +742,12 @@ impl SessionBackend {
                 }
             }
         }
+        // Ensure the first window (editor) is active, matching tmux's `select-window -t =<name>:^`.
+        if let Some(ref sid) = session_id
+            && let Err(error) = self.command(["window", "focus", "-s", sid, "1"])
+        {
+            errors.push(format!("{project} failed to open window: {}", failure_reason(&error)));
+        }
         Ok(CreatedSession { name, errors })
     }
 
@@ -1718,7 +1724,7 @@ case "$1 $2" in
   touch '{created_flag}'
   printf '{{"session_id":"session:abc"}}\n'
   ;;
-"window new"|"do session.select"|"session kill"|"window rename"|"session rename")
+"window new"|"window focus"|"do session.select"|"session kill"|"window rename"|"session rename")
   ;;
 *) exit 1 ;;
 esac
@@ -1757,6 +1763,7 @@ esac
             recorded.lines().any(|line| line.starts_with("window new -s session:abc terminal"))
         );
         assert!(recorded.lines().any(|line| line.starts_with("window new -s session:abc git")));
+        assert!(recorded.lines().any(|line| line == "window focus -s session:abc 1"));
         assert!(recorded.lines().any(|line| line == "do session.select session_id=session:abc"));
         assert!(
             recorded
