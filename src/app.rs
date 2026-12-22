@@ -876,7 +876,11 @@ impl AppState {
                     self.status = format!("Session is still {}", work.status());
                 } else if self.selected_session().is_some() {
                     self.open_window_pending = true;
-                    self.status = "Open window: press tmux index 0–9 (Esc cancels)".into();
+                    let (label, range) = match self.session_backend.multiplexer() {
+                        crate::backend::sessions::Multiplexer::Tmux => ("tmux", "0–9"),
+                        crate::backend::sessions::Multiplexer::Rex => ("rex", "1–9"),
+                    };
+                    self.status = format!("Open window: press {label} index {range} (Esc cancels)");
                 } else {
                     self.status = "No running session for this project; Enter creates one".into();
                 }
