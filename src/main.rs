@@ -70,17 +70,15 @@ async fn main() -> color_eyre::Result<()> {
         let shutdown = shutdown.clone();
         move || event::listen(tx, shutdown)
     });
-    let mut state = app::AppState::new(
-        root,
-        Vec::new(),
-        backend::sessions::SessionBackend::default(),
-        settings,
-        settings_error,
-    );
+    let detected_multiplexer = backend::sessions::Multiplexer::detect();
+    let session_backend = detected_multiplexer
+        .map(backend::sessions::SessionBackend::for_multiplexer)
+        .unwrap_or_default();
+    let mut state = app::AppState::new(root, Vec::new(), session_backend, settings, settings_error);
     state.user_home = user_home;
     state.build = backend::update::BuildInfo::current();
     state.initializing = true;
-    state.tmux_warning = std::env::var_os("TMUX").is_none();
+    state.tmux_warning = detected_multiplexer.is_none();
     if !state.tmux_warning
         && let Err(error) = state.session_backend.prepare_host_session()
     {
