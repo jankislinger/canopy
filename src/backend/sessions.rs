@@ -511,6 +511,43 @@ impl SessionBackend {
         }
     }
 
+    /// Opens and activates a terminal window in the session containing Canopy.
+    pub fn open_host_window(&self, project_path: &Path) -> Result<(), SessionError> {
+        let path = project_path.canonicalize().map_err(|error| {
+            SessionError::Command(format!("cannot resolve {}: {error}", project_path.display()))
+        })?;
+        let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned();
+        let directory = path.display().to_string();
+        match self.multiplexer {
+            Multiplexer::Tmux => {
+                if std::env::var_os("TMUX").is_none() {
+                    return Err(SessionError::OutsideTmux);
+                }
+                self.command_owned(vec![
+                    "new-window".into(),
+                    "-n".into(),
+                    name,
+                    "-c".into(),
+                    directory,
+                ])
+                .map(|_| ())
+            }
+            Multiplexer::Rex => {
+                if std::env::var_os("REX_BLOCK").is_none() {
+                    return Err(SessionError::OutsideRex);
+                }
+                self.command_owned(vec![
+                    "window".into(),
+                    "new".into(),
+                    name,
+                    "-c".into(),
+                    directory,
+                ])
+                .map(|_| ())
+            }
+        }
+    }
+
     /// Switches the current client to a specific window in an exact session.
     pub fn switch_to_window(
         &self,
@@ -1306,6 +1343,65 @@ mod tests {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_host_window_uses_current_tmux_or_rex_session() {
+        use std::{
+            fs,
+            os::unix::fs::PermissionsExt,
+            time::{SystemTime, UNIX_EPOCH},
+        };
+        const EXECUTABLE_ENV: &str = "CANOPY_TEST_HOST_WINDOW_EXECUTABLE";
+        const PROJECT_ENV: &str = "CANOPY_TEST_HOST_WINDOW_PROJECT";
+        const MULTIPLEXER_ENV: &str = "CANOPY_TEST_HOST_WINDOW_MULTIPLEXER";
+        if let Some(executable) = std::env::var_os(EXECUTABLE_ENV) {
+            let project = PathBuf::from(std::env::var_os(PROJECT_ENV).unwrap());
+            let multiplexer = match std::env::var(MULTIPLEXER_ENV).unwrap().as_str() {
+                "tmux" => Multiplexer::Tmux,
+                "rex" => Multiplexer::Rex,
+                value => panic!("unexpected multiplexer {value}"),
+            };
+            SessionBackend::new_with_multiplexer(multiplexer, executable)
+                .open_host_window(&project)
+                .unwrap();
+            return;
+        }
+        let temp = std::env::temp_dir().join(format!(
+            "canopy-host-window-test-{}",
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let project = temp.join("my-project");
+        fs::create_dir_all(&project).unwrap();
+        let executable = temp.join("multiplexer");
+        let log = temp.join("commands.log");
+        fs::write(&executable, format!("#!/bin/sh\nprintf '%s\\n' \"$*\" > '{}'\n", log.display()))
+            .unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        for multiplexer in ["tmux", "rex"] {
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "--exact",
+                    "backend::sessions::tests::open_host_window_uses_current_tmux_or_rex_session",
+                ])
+                .env(EXECUTABLE_ENV, &executable)
+                .env(PROJECT_ENV, &project)
+                .env(MULTIPLEXER_ENV, multiplexer)
+                .env_remove("TMUX")
+                .env_remove("REX_BLOCK");
+            command.env(if multiplexer == "tmux" { "TMUX" } else { "REX_BLOCK" }, "host-context");
+            let output = command.output().unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            let expected = if multiplexer == "tmux" {
+                format!("new-window -n my-project -c {}", project.display())
+            } else {
+                format!("window new my-project -c {}", project.display())
+            };
+            assert_eq!(fs::read_to_string(&log).unwrap().trim(), expected);
+        }
+        fs::remove_dir_all(temp).unwrap();
     }
 
     #[cfg(unix)]
