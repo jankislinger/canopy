@@ -1,14 +1,29 @@
 use crossterm::event::KeyCode;
 
 #[derive(Debug)]
+pub enum CommandTask {
+    Project(crate::backend::commands::CommandKind),
+    Recipe(String),
+    Upgrade,
+}
+
+impl CommandTask {
+    pub fn title(&self) -> String {
+        match self {
+            Self::Project(kind) => kind.title().into(),
+            Self::Recipe(input) => format!("Just: {input}"),
+            Self::Upgrade => "Upgrade".into(),
+        }
+    }
+}
+
+#[derive(Debug)]
 pub enum Action {
     Key(crossterm::event::KeyEvent),
     JustPrompt,
     Search,
     ActiveSessions,
     Quit,
-    Wait,
-    Done,
     Up,
     Down,
     Left,
@@ -36,7 +51,7 @@ pub enum Action {
     },
     CommandFinished {
         generation: u64,
-        title: String,
+        command: CommandTask,
         output: String,
         success: bool,
     },
@@ -87,7 +102,6 @@ impl Action {
             KeyCode::Char(':') => Self::JustPrompt,
             KeyCode::Char('/') => Self::Search,
             KeyCode::Char('a') => Self::ActiveSessions,
-            KeyCode::Char('w') => Self::Wait,
             KeyCode::Char('r') => Self::Refresh,
             KeyCode::Up => Self::Up,
             KeyCode::Down => Self::Down,

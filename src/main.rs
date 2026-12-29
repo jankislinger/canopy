@@ -1,11 +1,10 @@
-mod action;
 mod app;
-mod backend;
 mod cli;
 mod config;
 mod event;
-mod fuzzy;
 mod ui;
+
+use canopy::{action, backend, fuzzy};
 
 use std::sync::{
     Arc,
@@ -23,10 +22,8 @@ async fn main() -> color_eyre::Result<()> {
             return Ok(());
         }
         cli::Command::Version => {
-            println!(
-                "{}",
-                cli::version_line(env!("CANOPY_BUILD_SHA"), env!("CANOPY_BUILD_DIRTY") == "true")
-            );
+            let build = backend::update::BuildInfo::current();
+            println!("{}", cli::version_line(&build.sha, build.dirty));
             return Ok(());
         }
         cli::Command::Error(message) => {
@@ -70,20 +67,7 @@ async fn main() -> color_eyre::Result<()> {
         let shutdown = shutdown.clone();
         move || event::listen(tx, shutdown)
     });
-    let detected_multiplexer = backend::sessions::Multiplexer::detect();
-    let session_backend = detected_multiplexer
-        .map(backend::sessions::SessionBackend::for_multiplexer)
-        .unwrap_or_default();
-    let mut state = app::AppState::new(root, Vec::new(), session_backend, settings, settings_error);
-    state.user_home = user_home;
-    state.build = backend::update::BuildInfo::current();
-    state.initializing = true;
-    state.tmux_warning = detected_multiplexer.is_none();
-    if !state.tmux_warning
-        && let Err(error) = state.session_backend.prepare_host_session()
-    {
-        state.status = error.to_string();
-    }
+    let state = app::AppState::new(root, user_home, settings, settings_error);
     let result = state.run(&mut terminal, &mut rx, tx).await;
     ratatui::try_restore()?;
     shutdown.store(true, Ordering::Relaxed);

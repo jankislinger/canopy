@@ -90,7 +90,18 @@ The current module structure should evolve toward:
 ```text
 src/
 ├── main.rs
-├── app.rs
+├── app/
+│   ├── mod.rs
+│   ├── background.rs
+│   ├── commands.rs
+│   ├── events.rs
+│   ├── git.rs
+│   ├── recipes.rs
+│   ├── search.rs
+│   ├── sessions.rs
+│   ├── tests.rs
+│   ├── tree.rs
+│   └── version.rs
 ├── action.rs
 ├── event.rs
 ├── ui.rs
@@ -103,7 +114,8 @@ src/
 Responsibilities:
 
 - `main.rs`: startup, terminal lifecycle, and dependency wiring;
-- `app.rs`: state, actions, selection, and coordination;
+- `app/mod.rs` assembles application state and coordinates project selection.
+- The other files under `app/` handle input, background results, and feature-specific behavior.
 - `action.rs`: application actions and key bindings;
 - `event.rs`: terminal input and event delivery;
 - `ui.rs`: Ratatui rendering only;
