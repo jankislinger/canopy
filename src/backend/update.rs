@@ -13,13 +13,19 @@ const API_URL: &str = "https://api.github.com/repos/jankislinger/canopy";
 const CACHE_LIFETIME: Duration = Duration::from_secs(8 * 60 * 60);
 
 /// The commit this binary was built from and where it runs from.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct BuildInfo {
     pub sha: String,
     pub dirty: bool,
     /// Runs from the cargo target directory it was built in, e.g. via `cargo run`.
     pub dev: bool,
     target_dir: PathBuf,
+}
+
+impl Default for BuildInfo {
+    fn default() -> Self {
+        Self::current()
+    }
 }
 
 impl BuildInfo {

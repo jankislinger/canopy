@@ -46,14 +46,14 @@ pub(crate) fn draw_loading(f: &mut ratatui::Frame, build: &BuildInfo) {
 
 fn commands_block(s: &AppState) -> Block<'static> {
     let block = Block::bordered().title("Commands");
-    if s.upgraded {
+    if s.version.upgraded {
         let hint = " Upgraded: restart Canopy to apply ";
         return block
             .title(Line::from(hint).right_aligned().style(Style::default().fg(Color::Green)));
     }
-    let Some(update) = &s.update else { return block };
+    let Some(update) = &s.version.update else { return block };
     let commits = if update.ahead_by == 1 { "commit" } else { "commits" };
-    let hint = if s.build.dev {
+    let hint = if s.version.build.dev {
         format!(" {} is {} {commits} ahead ", crate::backend::update::BRANCH, update.ahead_by)
     } else {
         let short = update.latest.get(..7).unwrap_or(&update.latest);
@@ -84,14 +84,14 @@ fn session_status(
 
 /// Renders the project tree, details pane, and command hints.
 pub fn draw(f: &mut ratatui::Frame, s: &mut AppState) {
-    if s.initializing {
-        draw_loading(f, &s.build);
+    if s.tree.initializing {
+        draw_loading(f, &s.version.build);
         return;
     }
     let a = Layout::vertical([Constraint::Min(8), Constraint::Length(5)]).split(f.area());
     let p =
         Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)]).split(a[0]);
-    let rs = s.visible_rows();
+    let rs = s.tree.visible_rows(&s.settings);
     let list_width = p[0].width.saturating_sub(2) as usize;
     // Budget for the widest visible project, including its depth below Home.
     // Use the longest status so attaching a client doesn't change the layout.
@@ -115,12 +115,16 @@ pub fn draw(f: &mut ratatui::Frame, s: &mut AppState) {
         .iter()
         .map(|r| {
             let child = s
+                .tree
                 .repositories
                 .iter()
                 .flat_map(|repo| &repo.projects)
                 .any(|project| project.path != r.path && project.path.starts_with(&r.path));
-            let m =
-                if child { if s.expanded.contains(&r.path) { "▾" } else { "▸" } } else { " " };
+            let m = if child {
+                if s.tree.expanded.contains(&r.path) { "▾" } else { "▸" }
+            } else {
+                " "
+            };
             let n = r.path.file_name().unwrap_or(r.path.as_os_str()).to_string_lossy();
             let session_status = r
                 .kinds
@@ -128,15 +132,15 @@ pub fn draw(f: &mut ratatui::Frame, s: &mut AppState) {
                 .map(|_| {
                     let name = Session::name_for_path(&r.path);
                     session_status(
-                        s.session_work.get(&r.path).copied(),
-                        s.sessions.iter().find(|session| session.name == name),
+                        s.sessions.work.get(&r.path).copied(),
+                        s.sessions.items.iter().find(|session| session.name == name),
                         compact_status,
                     )
                 })
                 .unwrap_or("");
             let mut left = format!(
                 "{}{:indent$}{m} {n}",
-                if r.path == s.selected { "›" } else { " " },
+                if r.path == s.tree.selected { "›" } else { " " },
                 "",
                 indent = r.depth * 2
             );
@@ -172,8 +176,8 @@ pub fn draw(f: &mut ratatui::Frame, s: &mut AppState) {
             };
             let style = if r.hidden {
                 let style = Style::default().fg(Color::DarkGray);
-                if r.path == s.selected { style.add_modifier(Modifier::BOLD) } else { style }
-            } else if r.path == s.selected {
+                if r.path == s.tree.selected { style.add_modifier(Modifier::BOLD) } else { style }
+            } else if r.path == s.tree.selected {
                 Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)
             } else {
                 Style::default()
@@ -181,11 +185,11 @@ pub fn draw(f: &mut ratatui::Frame, s: &mut AppState) {
             ListItem::new(Line::from(format!("{left}{gap}{right}")).style(style))
         })
         .collect::<Vec<_>>();
-    s.project_list_state.select(rs.iter().position(|row| row.path == s.selected));
+    s.tree.list_state.select(rs.iter().position(|row| row.path == s.tree.selected));
     f.render_stateful_widget(
         List::new(items).block(Block::bordered().title("Projects")).scroll_padding(1),
         p[0],
-        &mut s.project_list_state,
+        &mut s.tree.list_state,
     );
     f.render_widget(details(s), p[1]);
     f.render_widget(
@@ -193,19 +197,23 @@ pub fn draw(f: &mut ratatui::Frame, s: &mut AppState) {
             Line::from("Enter: switch  c: new window  o0–9: window  s: start/restore  x: stop"),
             Line::from("t: test  l: lint  :: Just  r: refresh  H: hidden"),
             Line::from("/: find  a: sessions  Esc: close popup  q: quit"),
-            Line::from(if s.confirmation.is_some() { "Confirm stop: y/n" } else { &s.status }),
+            Line::from(if s.sessions.confirmation.is_some() {
+                "Confirm stop: y/n"
+            } else {
+                &s.status
+            }),
         ])
         .block(commands_block(s)),
         a[1],
     );
-    if let Some(Confirmation::StopSession { path, .. }) = &s.confirmation {
+    if let Some(Confirmation::StopSession { path, .. }) = &s.sessions.confirmation {
         let popup = centered_rect(60, 7, f.area());
         f.render_widget(Clear, popup);
         f.render_widget(
             Paragraph::new(vec![
                 Line::from(format!(
                     "Stop the selected {} session?",
-                    s.session_backend.multiplexer().label()
+                    s.sessions.backend.multiplexer().label()
                 )),
                 Line::from(path.display().to_string()),
                 Line::from("[y] confirm    [n/Esc] cancel"),
@@ -214,7 +222,7 @@ pub fn draw(f: &mut ratatui::Frame, s: &mut AppState) {
             popup,
         );
     }
-    if let Some(popup) = &s.command_popup {
+    if let Some(popup) = &s.commands.popup {
         let area = centered_rect(85, 20, f.area());
         f.render_widget(Clear, area);
         let border_color = match popup.success {
@@ -240,7 +248,7 @@ pub fn draw(f: &mut ratatui::Frame, s: &mut AppState) {
             area,
         );
     }
-    if let Some(prompt) = &mut s.recipe_prompt {
+    if let Some(prompt) = &mut s.recipes.prompt {
         let matches = prompt.filtered_recipes();
         let selected = matches.iter().position(|(index, _)| Some(*index) == prompt.selected);
         let recipe_name = selected.map(|position| matches[position].1.name.as_str()).unwrap_or("");
@@ -343,7 +351,7 @@ pub fn draw(f: &mut ratatui::Frame, s: &mut AppState) {
     if s.active_sessions.is_some() {
         draw_active_sessions(f, s);
     }
-    if s.tmux_warning {
+    if s.sessions.tmux_warning {
         let area = centered_rect(70, 9, f.area());
         f.render_widget(Clear, area);
         f.render_widget(
@@ -390,7 +398,7 @@ fn draw_active_sessions(f: &mut ratatui::Frame, s: &AppState) {
                     1 => "1 window".to_owned(),
                     count => format!("{count} windows"),
                 };
-                let status = if let Some(work) = s.session_work.get(&project.path) {
+                let status = if let Some(work) = s.sessions.work.get(&project.path) {
                     work.status().to_owned()
                 } else if project.attached_clients > 0 {
                     format!("attached ({})", project.attached_clients)
@@ -428,7 +436,7 @@ fn draw_fuzzy(f: &mut ratatui::Frame, s: &AppState) {
         .title(format!(
             "Find project {}/{}",
             results.len(),
-            s.repositories.iter().map(|r| r.projects.len()).sum::<usize>()
+            s.tree.repositories.iter().map(|r| r.projects.len()).sum::<usize>()
         ))
         .border_style(Style::default().fg(Color::Cyan));
     let inner = block.inner(area);
@@ -499,10 +507,10 @@ fn truncate_project_name(text: &str, width: usize) -> String {
 }
 
 fn details(s: &AppState) -> Paragraph<'_> {
-    let mut lines = vec![Line::from(s.selected.display().to_string())];
-    if s.git_status_loading {
+    let mut lines = vec![Line::from(s.tree.selected.display().to_string())];
+    if s.git.loading {
         lines.push(Line::from("Loading Git history..."));
-    } else if let Some(status) = &s.git_status {
+    } else if let Some(status) = &s.git.status {
         let (indicator, description, color) = match status.working_tree {
             crate::backend::git::WorkingTree::Clean => ("✓", "clean", Color::Green),
             crate::backend::git::WorkingTree::ChangesOutsideProject => {
@@ -538,12 +546,12 @@ fn details(s: &AppState) -> Paragraph<'_> {
     } else {
         lines.push(Line::from("Not in a Git repository"));
     }
-    let work = s.session_work.get(&s.selected);
+    let work = s.sessions.work.get(&s.tree.selected);
     if work.is_some() || s.selected_session().is_some() {
         let session = s.selected_session();
         let name = session
             .map(|session| session.name.clone())
-            .unwrap_or_else(|| Session::name_for_path(&s.selected));
+            .unwrap_or_else(|| Session::name_for_path(&s.tree.selected));
         let session_state = if let Some(work) = work {
             work.status().to_owned()
         } else if session.is_some_and(|session| session.attached_clients > 0) {
@@ -554,7 +562,7 @@ fn details(s: &AppState) -> Paragraph<'_> {
         lines.push(Line::from(""));
         lines.push(Line::from(format!(
             "{}: {name} · {session_state}",
-            s.session_backend.multiplexer().label()
+            s.sessions.backend.multiplexer().label()
         )));
         for window in session.map(|session| session.windows.as_slice()).unwrap_or(&[]) {
             lines.push(Line::from(vec![
@@ -576,10 +584,13 @@ fn details(s: &AppState) -> Paragraph<'_> {
             ]));
         }
     }
-    if let Some(listing) = &s.just_listing {
+    if let Some(listing) = &s.recipes.listing {
         lines.push(Line::from(""));
         lines.push(Line::from("Just recipes:"));
-        lines.extend(listing.lines().map(Line::from));
+        match listing {
+            Ok(listing) => lines.extend(listing.lines().map(Line::from)),
+            Err(error) => lines.push(Line::from(format!("  Could not list recipes: {error}"))),
+        }
     }
     Paragraph::new(lines).block(Block::bordered().title("Details"))
 }
@@ -613,72 +624,39 @@ mod tests {
         config::Settings,
     };
     use ratatui::{Terminal, backend::TestBackend};
-    use std::{
-        collections::{HashMap, HashSet},
-        path::PathBuf,
-    };
+    use std::path::PathBuf;
 
     fn test_state() -> AppState {
-        AppState {
-            repositories: Vec::new(),
-            home: PathBuf::from("/home/test"),
-            user_home: PathBuf::from("/home/test"),
-            selected: PathBuf::from("/home/test/repo"),
-            project_list_state: Default::default(),
-            expanded: HashSet::new(),
-            show_hidden: false,
-            settings: Settings::default(),
-            error_popup: None,
-            tmux_warning: false,
-            loading: false,
-            completed: 0,
-            spinner: 0,
-            status: String::new(),
-            sessions: Vec::new(),
-            session_work: HashMap::new(),
-            open_window_pending: false,
-            session_backend: SessionBackend::default(),
-            confirmation: None,
-            project_scan_generation: 0,
-            initializing: false,
-            project_scan_pending: false,
-            command_popup: None,
-            recipe_prompt: None,
-            fuzzy: None,
-            active_sessions: None,
-            command_generation: 0,
-            command_cancellation: None,
-            git_status: Some(GitStatus {
-                repository: PathBuf::from("/home/test/repo"),
-                branch: "main".into(),
-                working_tree: WorkingTree::Clean,
-                commits: vec![
-                    GitCommit {
-                        sha: "123456".into(),
-                        author: "AL".into(),
-                        authored_by_user: true,
-                        message: "latest".into(),
-                        age: "1 hour ago".into(),
-                    },
-                    GitCommit {
-                        sha: "abcdef".into(),
-                        author: "GH".into(),
-                        authored_by_user: false,
-                        message: "older".into(),
-                        age: "2 hours ago".into(),
-                    },
-                ],
-            }),
-            just_listing: None,
-            git_status_cache: Default::default(),
-            git_status_loading: false,
-            git_status_generation: 0,
-            sessions_refresh_generation: 0,
-            sessions_refresh_pending: false,
-            build: Default::default(),
-            update: None,
-            upgraded: false,
-        }
+        let mut state = AppState::with_repositories(
+            PathBuf::from("/home/test"),
+            Vec::new(),
+            SessionBackend::default(),
+            Settings::default(),
+            None,
+        );
+        state.tree.selected = state.tree.home.join("repo");
+        state.git.status = Some(GitStatus {
+            repository: PathBuf::from("/home/test/repo"),
+            branch: "main".into(),
+            working_tree: WorkingTree::Clean,
+            commits: vec![
+                GitCommit {
+                    sha: "123456".into(),
+                    author: "AL".into(),
+                    authored_by_user: true,
+                    message: "latest".into(),
+                    age: "1 hour ago".into(),
+                },
+                GitCommit {
+                    sha: "abcdef".into(),
+                    author: "GH".into(),
+                    authored_by_user: false,
+                    message: "older".into(),
+                    age: "2 hours ago".into(),
+                },
+            ],
+        });
+        state
     }
 
     #[test]
@@ -692,16 +670,17 @@ mod tests {
         };
         let text = render(&mut state);
         assert!(!text.contains("u: upgrade") && !text.contains("ahead"));
-        state.update = Some(UpdateInfo { latest: "abcdef123456".into(), ahead_by: 3 });
+        state.version.build.dev = false;
+        state.version.update = Some(UpdateInfo { latest: "abcdef123456".into(), ahead_by: 3 });
         assert!(
             render(&mut state).contains("New version available (3 commits, abcdef1)  u: upgrade")
         );
-        state.build.dev = true;
+        state.version.build.dev = true;
         let text = render(&mut state);
         assert!(text.contains(&format!("{} is 3 commits ahead", crate::backend::update::BRANCH)));
         assert!(!text.contains("u: upgrade"));
-        state.build.dev = false;
-        state.upgraded = true;
+        state.version.build.dev = false;
+        state.version.upgraded = true;
         let text = render(&mut state);
         assert!(text.contains("Upgraded: restart Canopy to apply"));
         assert!(!text.contains("u: upgrade"));
@@ -717,7 +696,7 @@ mod tests {
         let running = PathBuf::from("/home/test/repo");
         let attached = PathBuf::from("/home/test/repo/service");
         let idle = PathBuf::from("/home/test/other");
-        state.repositories.push(Repository {
+        state.tree.repositories.push(Repository {
             path: running.clone(),
             projects: vec![
                 Project::new(running.clone(), vec![ProjectKind::Git], None),
@@ -725,7 +704,7 @@ mod tests {
                 Project::new(idle.clone(), vec![ProjectKind::Python], None),
             ],
         });
-        state.sessions = vec![
+        state.sessions.items = vec![
             Session {
                 name: Session::name_for_path(&running),
                 attached_clients: 0,
@@ -776,14 +755,14 @@ mod tests {
     fn details_shows_windows_for_running_and_attached_sessions() {
         use crate::backend::sessions::{Session, Window};
         let mut state = test_state();
-        state.repositories.push(Repository {
-            path: state.selected.clone(),
-            projects: vec![Project::new(state.selected.clone(), vec![ProjectKind::Git], None)],
+        state.tree.repositories.push(Repository {
+            path: state.tree.selected.clone(),
+            projects: vec![Project::new(state.tree.selected.clone(), vec![ProjectKind::Git], None)],
         });
-        state.sessions.push(Session {
-            name: Session::name_for_path(&state.selected),
+        state.sessions.items.push(Session {
+            name: Session::name_for_path(&state.tree.selected),
             attached_clients: 0,
-            working_directory: state.selected.clone(),
+            working_directory: state.tree.selected.clone(),
             windows: vec![Window {
                 index: 3,
                 id: "@42".into(),
@@ -791,11 +770,11 @@ mod tests {
                 active: true,
                 pane_count: 2,
                 command: "codex".into(),
-                working_directory: state.selected.clone(),
+                working_directory: state.tree.selected.clone(),
             }],
         });
         for clients in [0, 2] {
-            state.sessions[0].attached_clients = clients;
+            state.sessions.items[0].attached_clients = clients;
             let mut terminal = Terminal::new(TestBackend::new(100, 16)).unwrap();
             terminal.draw(|frame| frame.render_widget(details(&state), frame.area())).unwrap();
             let text: String =
@@ -813,17 +792,17 @@ mod tests {
             backend::sessions::{Session, Window},
         };
         let mut state = test_state();
-        state.repositories.push(Repository {
-            path: state.selected.clone(),
-            projects: vec![Project::new(state.selected.clone(), vec![ProjectKind::Git], None)],
+        state.tree.repositories.push(Repository {
+            path: state.tree.selected.clone(),
+            projects: vec![Project::new(state.tree.selected.clone(), vec![ProjectKind::Git], None)],
         });
-        for ancestor in state.selected.ancestors().skip(1) {
-            state.expanded.insert(ancestor.to_path_buf());
+        for ancestor in state.tree.selected.ancestors().skip(1) {
+            state.tree.expanded.insert(ancestor.to_path_buf());
         }
-        state.sessions.push(Session {
-            name: Session::name_for_path(&state.selected),
+        state.sessions.items.push(Session {
+            name: Session::name_for_path(&state.tree.selected),
             attached_clients: 2,
-            working_directory: state.selected.clone(),
+            working_directory: state.tree.selected.clone(),
             windows: vec![Window {
                 index: 1,
                 id: "@1".into(),
@@ -831,10 +810,10 @@ mod tests {
                 active: true,
                 pane_count: 1,
                 command: "nvim".into(),
-                working_directory: state.selected.clone(),
+                working_directory: state.tree.selected.clone(),
             }],
         });
-        state.session_work.insert(state.selected.clone(), SessionWork::Open);
+        state.sessions.work.insert(state.tree.selected.clone(), SessionWork::Open);
         state.active_sessions = Some(ActiveSessions { selected: 0 });
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
         terminal.draw(|frame| draw(frame, &mut state)).unwrap();
@@ -856,8 +835,8 @@ mod tests {
             terminal.backend().buffer().content.iter().map(|cell| cell.symbol()).collect();
         assert!(!text.contains("Just recipes:"));
 
-        state.just_listing =
-            Some("  deploy target  # Deploy to target\n  test           # Run tests".into());
+        state.recipes.listing =
+            Some(Ok("  deploy target  # Deploy to target\n  test           # Run tests".into()));
         terminal.draw(|frame| frame.render_widget(details(&state), frame.area())).unwrap();
         let buffer = terminal.backend().buffer();
         let row = |y| (1..99).map(|x| buffer[(x, y)].symbol()).collect::<String>();
@@ -871,13 +850,13 @@ mod tests {
     #[test]
     fn recipe_prompt_shows_recipes_and_command_input_at_different_sizes() {
         let mut state = test_state();
-        state.recipe_prompt = Some(crate::app::RecipePrompt::new(
-            state.selected.clone(),
-            state.selected.join("justfile"),
+        state.recipes.prompt = Some(crate::app::RecipePrompt::new(
+            state.tree.selected.clone(),
+            state.tree.selected.join("justfile"),
             0,
             Some("  deploy target  # Deploy\n  test           # Test".into()),
         ));
-        let prompt = state.recipe_prompt.as_mut().unwrap();
+        let prompt = state.recipes.prompt.as_mut().unwrap();
         prompt.input = "dply".into();
         prompt.cursor = prompt.input.len();
         prompt.arguments = "'a long target name'".into();
@@ -903,8 +882,8 @@ mod tests {
     #[test]
     fn startup_screen_handles_large_and_small_terminals() {
         let mut state = test_state();
-        state.initializing = true;
-        state.tmux_warning = true;
+        state.tree.initializing = true;
+        state.sessions.tmux_warning = true;
         for (width, height) in [(100, 24), (30, 10), (1, 1)] {
             let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
             terminal.draw(|frame| draw(frame, &mut state)).unwrap();
@@ -914,7 +893,7 @@ mod tests {
             assert!(!text.contains("outside tmux"));
             if width > 1 {
                 assert!(text.contains("Loading projects…"));
-                assert!(height < 10 || text.contains("Build unknown"));
+                assert!(height < 10 || text.contains(&state.version.build.label()));
                 if width < 54 {
                     assert!(text.contains("canopy"));
                 } else {
@@ -927,14 +906,14 @@ mod tests {
     #[test]
     fn tmux_warning_is_visible_after_loading_and_can_be_dismissed() {
         let mut state = test_state();
-        state.tmux_warning = true;
+        state.sessions.tmux_warning = true;
         let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
         terminal.draw(|frame| draw(frame, &mut state)).unwrap();
         let text: String =
             terminal.backend().buffer().content.iter().map(|cell| cell.symbol()).collect();
         assert!(text.contains("Warning: outside tmux"));
         assert!(text.contains("tmux new-session canopy"));
-        state.tmux_warning = false;
+        state.sessions.tmux_warning = false;
         terminal.draw(|frame| draw(frame, &mut state)).unwrap();
         let text: String =
             terminal.backend().buffer().content.iter().map(|cell| cell.symbol()).collect();
@@ -944,21 +923,21 @@ mod tests {
     #[test]
     fn directory_arrows_show_collapsed_and_expanded_states() {
         let mut state = test_state();
-        let repository = state.selected.clone();
-        state.repositories = vec![Repository {
+        let repository = state.tree.selected.clone();
+        state.tree.repositories = vec![Repository {
             path: repository.clone(),
             projects: vec![
                 Project::new(repository.clone(), vec![ProjectKind::Git], None),
                 Project::new(repository.join("library"), vec![ProjectKind::Rust], None),
             ],
         }];
-        state.expanded.insert(state.home.clone());
+        state.tree.expanded.insert(state.tree.home.clone());
         let mut terminal = Terminal::new(TestBackend::new(100, 15)).unwrap();
 
         terminal.draw(|frame| draw(frame, &mut state)).unwrap();
         assert_eq!(terminal.backend().buffer()[(2, 1)].symbol(), "▸");
 
-        state.expanded.insert(repository);
+        state.tree.expanded.insert(repository);
         terminal.draw(|frame| draw(frame, &mut state)).unwrap();
         let buffer = terminal.backend().buffer();
         assert_eq!(buffer[(2, 1)].symbol(), "▾");
@@ -980,24 +959,31 @@ mod tests {
             ("repo", 1, true),
         ] {
             let mut state = test_state();
-            state.selected = state.home.join(path);
-            state.repositories = vec![Repository {
-                path: state.selected.clone(),
-                projects: vec![Project::new(state.selected.clone(), vec![ProjectKind::Git], None)],
+            state.tree.selected = state.tree.home.join(path);
+            state.tree.repositories = vec![Repository {
+                path: state.tree.selected.clone(),
+                projects: vec![Project::new(
+                    state.tree.selected.clone(),
+                    vec![ProjectKind::Git],
+                    None,
+                )],
             }];
-            for ancestor in state.selected.ancestors().skip(1) {
-                state.expanded.insert(ancestor.to_path_buf());
+            for ancestor in state.tree.selected.ancestors().skip(1) {
+                state.tree.expanded.insert(ancestor.to_path_buf());
             }
-            let row =
-                state.visible_rows().iter().position(|row| row.path == state.selected).unwrap()
-                    as u16
-                    + 1;
+            let row = state
+                .tree
+                .visible_rows(&state.settings)
+                .iter()
+                .position(|row| row.path == state.tree.selected)
+                .unwrap() as u16
+                + 1;
             for clients in [None, Some(0), Some(1)] {
-                state.sessions = clients
+                state.sessions.items = clients
                     .map(|attached_clients| Session {
-                        name: Session::name_for_path(&state.selected),
+                        name: Session::name_for_path(&state.tree.selected),
                         attached_clients,
-                        working_directory: state.selected.clone(),
+                        working_directory: state.tree.selected.clone(),
                         windows: Vec::new(),
                     })
                     .into_iter()
@@ -1031,20 +1017,20 @@ mod tests {
         let projects: Vec<_> = (0..20)
             .map(|index| {
                 Project::new(
-                    state.home.join(format!("project-{index:02}")),
+                    state.tree.home.join(format!("project-{index:02}")),
                     vec![ProjectKind::Git],
                     None,
                 )
             })
             .collect();
-        state.repositories = vec![Repository { path: state.home.clone(), projects }];
-        state.expanded.insert(state.home.clone());
+        state.tree.repositories = vec![Repository { path: state.tree.home.clone(), projects }];
+        state.tree.expanded.insert(state.tree.home.clone());
         let mut terminal = Terminal::new(TestBackend::new(100, 15)).unwrap();
 
         for (index, expected_offset) in [(0, 0), (6, 0), (7, 1), (15, 9), (0, 0)] {
-            state.selected = state.home.join(format!("project-{index:02}"));
+            state.tree.selected = state.tree.home.join(format!("project-{index:02}"));
             terminal.draw(|frame| draw(frame, &mut state)).unwrap();
-            assert_eq!(state.project_list_state.offset(), expected_offset);
+            assert_eq!(state.tree.list_state.offset(), expected_offset);
             let selected_y = 1 + (index - expected_offset) as u16;
             let buffer = terminal.backend().buffer();
             assert_eq!(buffer[(1, selected_y)].symbol(), "›");
@@ -1053,10 +1039,10 @@ mod tests {
         }
 
         // A smaller viewport must still show the next project below the selected one.
-        state.selected = state.home.join("project-15");
+        state.tree.selected = state.tree.home.join("project-15");
         terminal.backend_mut().resize(100, 13);
         terminal.draw(|frame| draw(frame, &mut state)).unwrap();
-        assert_eq!(state.project_list_state.offset(), 11);
+        assert_eq!(state.tree.list_state.offset(), 11);
         let buffer = terminal.backend().buffer();
         assert_eq!(buffer[(1, 5)].symbol(), "›");
         let below: String = (1..49).map(|x| buffer[(x, 6)].symbol()).collect();
