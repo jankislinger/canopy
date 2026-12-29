@@ -190,7 +190,7 @@ pub fn draw(f: &mut ratatui::Frame, s: &mut AppState) {
     f.render_widget(details(s), p[1]);
     f.render_widget(
         Paragraph::new(vec![
-            Line::from("Enter: switch  o0–9: window  s: start/restore  x: stop"),
+            Line::from("Enter: switch  c: new window  o0–9: window  s: start/restore  x: stop"),
             Line::from("t: test  l: lint  :: Just  r: refresh  H: hidden"),
             Line::from("/: find  a: sessions  Esc: close popup  q: quit"),
             Line::from(if s.confirmation.is_some() { "Confirm stop: y/n" } else { &s.status }),

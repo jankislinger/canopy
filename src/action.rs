@@ -15,6 +15,7 @@ pub enum Action {
     Right,
     ToggleHidden,
     Open,
+    NewWindow,
     OpenWindowPrefix,
     WindowDigit(usize),
     Refresh,
@@ -94,6 +95,7 @@ impl Action {
             KeyCode::Right => Self::Right,
             KeyCode::Char('H') => Self::ToggleHidden,
             KeyCode::Enter => Self::Open,
+            KeyCode::Char('c') => Self::NewWindow,
             KeyCode::Char('o') => Self::OpenWindowPrefix,
             KeyCode::Char(digit @ '0'..='9') => Self::WindowDigit(digit as usize - '0' as usize),
             KeyCode::Char('s') => Self::Start,
@@ -116,6 +118,11 @@ mod tests {
     #[test]
     fn capital_h_toggles_hidden_entries() {
         assert!(matches!(Action::from_key(KeyCode::Char('H')), Some(Action::ToggleHidden)));
+    }
+
+    #[test]
+    fn c_opens_a_new_window() {
+        assert!(matches!(Action::from_key(KeyCode::Char('c')), Some(Action::NewWindow)));
     }
 
     #[test]

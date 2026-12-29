@@ -497,6 +497,7 @@ impl AppState {
                         }
                         Action::ToggleHidden => self.toggle_hidden(tx.clone()),
                         Action::Open => self.begin_session(tx.clone(), true),
+                        Action::NewWindow => self.open_host_window(),
                         Action::Start => self.begin_session(tx.clone(), false),
                         Action::Stop => self.request_stop_session(),
                         Action::Confirm => {},
@@ -905,6 +906,19 @@ impl AppState {
             Err(error) => error.to_string(),
         };
         self.refresh_sessions();
+    }
+
+    fn open_host_window(&mut self) {
+        let Some(project) = self.selected_project() else {
+            self.status = "Select a project to open a terminal window".into();
+            return;
+        };
+        let path = project.path.clone();
+        let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
+        self.status = match self.session_backend.open_host_window(&path) {
+            Ok(()) => format!("Opened {name} in Canopy's session"),
+            Err(error) => error.to_string(),
+        };
     }
 
     /// Opens a project or starts or restores its session in the background.
