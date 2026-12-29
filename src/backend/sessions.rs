@@ -1563,13 +1563,16 @@ mod tests {
             "canopy-restore-{}",
             SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
         ));
-        fs::create_dir_all(directory.join("project")).unwrap();
+        let project = directory.join("project");
+        let session_name = Session::name_for_path(&project);
+        fs::create_dir_all(&project).unwrap();
         fs::write(directory.join("lazygit"), "#!/bin/sh\nexec sleep 120\n").unwrap();
         fs::set_permissions(directory.join("lazygit"), fs::Permissions::from_mode(0o755)).unwrap();
         let executable = directory.join("tmux-wrapper");
         fs::write(
             &executable,
-            r#"#!/bin/sh
+            format!(
+                r#"#!/bin/sh
 root=$(dirname "$0")
 PATH="$root:$PATH"
 export PATH
@@ -1585,10 +1588,11 @@ if [ "$1" = new-window ] && [ -f "$root/fail-agent" ]; then
     done
 fi
 if [ "$1" = swap-window ] && [ -f "$root/close-session" ]; then
-    tmux -S "$root/socket" kill-session -t '=project'
+    tmux -S "$root/socket" kill-session -t '={session_name}'
 fi
 exec tmux -S "$root/socket" -f /dev/null "$@"
-"#,
+"#
+            ),
         )
         .unwrap();
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
@@ -1596,7 +1600,6 @@ exec tmux -S "$root/socket" -f /dev/null "$@"
         let server = TestServer { directory, backend: SessionBackend::new(executable) };
         let backend = &server.backend;
         assert!(backend.list().unwrap().is_empty());
-        let project = server.directory.join("project");
         let prepare =
             || backend.start_or_restore(&project, "exec sleep 120", "exec sleep 120").unwrap();
         let PreparedSession::Created(created) = prepare() else { panic!("expected a new session") };
@@ -1606,8 +1609,9 @@ exec tmux -S "$root/socket" -f /dev/null "$@"
                 .command(args.iter().copied())
                 .unwrap_or_else(|error| panic!("{args:?}: {error}"))
         };
-        let session = "=project:";
-        let windows = || backend.session_windows(session).unwrap();
+        let session = format!("={session_name}:");
+        let target = |index| format!("={session_name}:{index}");
+        let windows = || backend.session_windows(&session).unwrap();
         let first = windows();
         assert_eq!(
             first.iter().map(|window| window.name.as_str()).collect::<Vec<_>>(),
@@ -1615,17 +1619,17 @@ exec tmux -S "$root/socket" -f /dev/null "$@"
         );
         let editor = &first[0].id;
         let git = &first[3].id;
-        command(&["kill-window", "-t", "=project:1"]);
-        command(&["rename-window", "-t", "=project:2", "notes"]);
+        command(&["kill-window", "-t", &target(1)]);
+        command(&["rename-window", "-t", &target(2), "notes"]);
         let notes = &first[2].id;
         command(&["set-option", "-t", "$0", "base-index", "1"]);
-        command(&["new-window", "-d", "-t", "=project:7", "-n", "editor"]);
-        command(&["new-window", "-d", "-t", "=project:10", "-n", "logs"]);
-        command(&["split-window", "-t", "=project:2", "exec sleep 120"]);
-        command(&["select-window", "-t", "=project:2"]);
-        let pane = || command(&["display-message", "-p", "-t", session, "#{pane_id}"]);
+        command(&["new-window", "-d", "-t", &target(7), "-n", "editor"]);
+        command(&["new-window", "-d", "-t", &target(10), "-n", "logs"]);
+        command(&["split-window", "-t", &target(2), "exec sleep 120"]);
+        command(&["select-window", "-t", &target(2)]);
+        let pane = || command(&["display-message", "-p", "-t", &session, "#{pane_id}"]);
         let active_pane = pane();
-        let pane_ids = || command(&["list-panes", "-s", "-t", session, "-F", "#{pane_id}"]);
+        let pane_ids = || command(&["list-panes", "-s", "-t", &session, "-F", "#{pane_id}"]);
         let original_panes = pane_ids();
         let before = windows();
         command(&["set-option", "-t", "$0", "renumber-windows", "on"]);
@@ -1670,7 +1674,7 @@ exec tmux -S "$root/socket" -f /dev/null "$@"
         assert!(!unchanged.changed);
         assert_eq!(windows(), after);
 
-        command(&["swap-window", "-d", "-s", "=project:1", "-t", "=project:4"]);
+        command(&["swap-window", "-d", "-s", &target(1), "-t", &target(4)]);
         fs::write(server.directory.join("close-session"), "").unwrap();
         let PreparedSession::Restored(interrupted) = prepare() else { panic!("expected restore") };
         assert!(interrupted.errors.iter().any(|error| error.contains("could not reorder windows")));
@@ -1761,7 +1765,8 @@ exec tmux -S "$root/socket" -f /dev/null "$@"
             time::{SystemTime, UNIX_EPOCH},
         };
         let temp = std::env::temp_dir().join(format!(
-            "canopy-rex-list-test-{}",
+            "canopy-rex-list-test-{}-{}",
+            std::process::id(),
             SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
         ));
         fs::create_dir_all(&temp).unwrap();
