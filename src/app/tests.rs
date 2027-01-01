@@ -555,7 +555,7 @@ esac
     }
     assert!(state.fuzzy_results().is_empty());
     let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
-    terminal.draw(|frame| crate::ui::draw(frame, &mut state)).unwrap();
+    terminal.draw(|frame| crate::ui::draw(frame, &state, &mut Default::default())).unwrap();
     let text: String =
         terminal.backend().buffer().content.iter().map(|cell| cell.symbol()).collect();
     assert!(text.contains("/ zzz"));

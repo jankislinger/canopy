@@ -4,7 +4,7 @@ use crate::backend::sessions::{
     CreatedSession, PreparedSession, RestoredSession, Session, SessionBackend,
 };
 use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tokio::sync::mpsc::Sender;
 
 #[derive(Default)]
@@ -12,7 +12,7 @@ pub struct Sessions {
     pub items: Vec<Session>,
     pub work: HashMap<PathBuf, SessionWork>,
     pub open_window_pending: bool,
-    pub backend: SessionBackend,
+    pub(super) backend: SessionBackend,
     pub confirmation: Option<Confirmation>,
     pub(super) refresh_generation: u64,
     pub(super) refresh_pending: bool,
@@ -114,17 +114,13 @@ impl AppState {
         self.sessions.run_next(tx);
     }
 
-    fn selected_session_name(&self) -> Option<String> {
-        if self.tree.selected_project().is_some() {
-            Some(Session::name_for_path(&self.tree.selected))
-        } else {
-            None
-        }
+    pub fn selected_project_session(&self) -> Option<ProjectSession<'_>> {
+        let project = self.tree.selected_project()?;
+        Some(self.sessions.for_project(&project.path))
     }
 
-    pub fn selected_session(&self) -> Option<&Session> {
-        let name = self.selected_session_name()?;
-        self.sessions.items.iter().find(|session| session.name == name)
+    fn selected_session(&self) -> Option<&Session> {
+        self.selected_project_session()?.session
     }
 
     pub(super) fn begin_window_shortcut(&mut self) {
@@ -172,13 +168,13 @@ impl AppState {
 
     /// Opens a project or starts or restores its session in the background.
     pub(super) fn begin_session(&mut self, tx: Sender<AppEvent>, switch: bool) {
-        let Some(name) = self.selected_session_name() else {
+        let Some(ProjectSession { name, session: running, work }) = self.selected_project_session()
+        else {
             return;
         };
-        if self.sessions.work.contains_key(&self.tree.selected) {
+        if work.is_some() {
             return;
         }
-        let running = self.sessions.items.iter().find(|session| session.name == name);
         if switch && let Some(session) = running {
             self.queue_operation(
                 Operation::Switch {
@@ -315,7 +311,23 @@ fn restore_status(result: RestoredSession) -> String {
     }
 }
 
+pub(crate) struct ProjectSession<'a> {
+    pub name: String,
+    pub session: Option<&'a Session>,
+    pub work: Option<SessionWork>,
+}
+
 impl Sessions {
+    pub fn for_project(&self, path: &Path) -> ProjectSession<'_> {
+        let name = Session::name_for_path(path);
+        let session = self.items.iter().find(|s| s.name == name);
+        ProjectSession { name, session, work: self.work.get(path).copied() }
+    }
+
+    pub fn label(&self) -> &'static str {
+        self.backend.multiplexer().label()
+    }
+
     pub(super) fn detect() -> Self {
         match crate::backend::sessions::Multiplexer::detect() {
             Some(multiplexer) => {

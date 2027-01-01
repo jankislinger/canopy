@@ -104,7 +104,7 @@ src/
 │   └── version.rs
 ├── action.rs
 ├── event.rs
-├── ui.rs
+├── ui/
 └── backend/
     ├── mod.rs
     ├── api.rs
@@ -122,7 +122,7 @@ Responsibilities:
 - The other files under `app/` handle input, background results, and feature-specific behavior.
 - `action.rs`: application actions and key bindings;
 - `event.rs`: terminal input and event delivery;
-- `ui.rs`: Ratatui rendering only;
+- `ui/mod.rs` lays out the screen and orders overlays. Each feature view under `ui/` reads the data it needs, with mutable access limited to Ratatui widget state.
 - `backend/api.rs` discovers projects and reads their metadata.
 - `backend/sessions/mod.rs` defines the session API and shared types.
 - `backend/sessions/process.rs` runs commands and enforces timeouts for both multiplexers.

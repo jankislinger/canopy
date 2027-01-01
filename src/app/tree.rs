@@ -2,7 +2,6 @@ use super::AppState;
 use crate::action::{AppEvent, TaskResult};
 use crate::backend::{Project, ProjectKind, Repository};
 use crate::config::{DisplayMode, Settings};
-use ratatui::widgets::ListState;
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use tokio::sync::mpsc::Sender;
@@ -11,7 +10,6 @@ pub struct ProjectTree {
     pub repositories: Vec<Repository>,
     pub home: PathBuf,
     pub selected: PathBuf,
-    pub list_state: ListState,
     pub expanded: HashSet<PathBuf>,
     pub show_hidden: bool,
     pub(super) scan_generation: u64,
@@ -37,7 +35,6 @@ impl ProjectTree {
             home,
             initializing: repositories.is_none(),
             repositories: repositories.unwrap_or_default(),
-            list_state: ListState::default(),
             expanded: HashSet::new(),
             show_hidden: false,
             scan_generation: 0,
@@ -101,10 +98,19 @@ impl ProjectTree {
 
     /// Reports whether the selected directory contains a discovered project below it.
     pub(super) fn selected_has_children(&self) -> bool {
+        self.expansion(&self.selected).is_some()
+    }
+
+    pub fn project_count(&self) -> usize {
+        self.repositories.iter().map(|repo| repo.projects.len()).sum()
+    }
+
+    pub fn expansion(&self, path: &Path) -> Option<bool> {
         self.repositories
             .iter()
             .flat_map(|r| &r.projects)
-            .any(|p| p.path != self.selected && p.path.starts_with(&self.selected))
+            .any(|p| p.path != path && p.path.starts_with(path))
+            .then(|| self.expanded.contains(path))
     }
 
     /// Moves selection through the currently visible tree rows.
