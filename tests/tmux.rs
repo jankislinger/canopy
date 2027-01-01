@@ -5,7 +5,7 @@ use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use serde_json::json;
 use std::{
     fs, io,
-    os::unix::fs::{DirBuilderExt, symlink},
+    os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::{Path, PathBuf},
     process::Command,
     thread,
@@ -145,9 +145,15 @@ slow:
         });
         fs::write(&config, settings.to_string()).unwrap();
         // Keep interactive programs and update requests local to this test.
-        symlink("/bin/cat", self.home.join("lazygit")).unwrap();
-        symlink("/usr/bin/false", self.home.join("curl")).unwrap();
-        let mut paths = vec![self.home.clone()];
+        // A symlink named lazygit can change how a multicall cat binary dispatches.
+        let bin = self.target.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        for (name, body) in [("lazygit", "exec cat"), ("curl", "exit 1")] {
+            let path = bin.join(name);
+            fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mut paths = vec![bin];
         paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
         let rustup = std::env::var_os("RUSTUP_HOME")
             .map(PathBuf::from)
