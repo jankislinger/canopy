@@ -561,7 +561,7 @@ fn details(s: &AppState) -> Paragraph<'_> {
         };
         lines.push(Line::from(""));
         lines.push(Line::from(format!(
-            "{}: {name} · {session_state}",
+            "{}: {session_state} · {name}",
             s.sessions.backend.multiplexer().label()
         )));
         for window in session.map(|session| session.windows.as_slice()).unwrap_or(&[]) {
@@ -706,6 +706,7 @@ mod tests {
         });
         state.sessions.items = vec![
             Session {
+                id: "$1".into(),
                 name: Session::name_for_path(&running),
                 attached_clients: 0,
                 working_directory: running,
@@ -720,6 +721,7 @@ mod tests {
                 }],
             },
             Session {
+                id: "$1".into(),
                 name: Session::name_for_path(&attached),
                 attached_clients: 2,
                 working_directory: attached,
@@ -760,6 +762,7 @@ mod tests {
             projects: vec![Project::new(state.tree.selected.clone(), vec![ProjectKind::Git], None)],
         });
         state.sessions.items.push(Session {
+            id: "$1".into(),
             name: Session::name_for_path(&state.tree.selected),
             attached_clients: 0,
             working_directory: state.tree.selected.clone(),
@@ -800,6 +803,7 @@ mod tests {
             state.tree.expanded.insert(ancestor.to_path_buf());
         }
         state.sessions.items.push(Session {
+            id: "$1".into(),
             name: Session::name_for_path(&state.tree.selected),
             attached_clients: 2,
             working_directory: state.tree.selected.clone(),
@@ -821,7 +825,7 @@ mod tests {
             terminal.backend().buffer().content.iter().map(|cell| cell.symbol()).collect();
         assert!(text.contains("◐  starting"), "{text}");
         assert!(text.contains("tmux:"));
-        assert!(text.contains(" · starting"));
+        assert!(text.contains("tmux: starting"));
         assert!(!text.contains("attached"));
         assert!(text.contains("starting · 1 window"));
     }
@@ -981,6 +985,7 @@ mod tests {
             for clients in [None, Some(0), Some(1)] {
                 state.sessions.items = clients
                     .map(|attached_clients| Session {
+                        id: "$1".into(),
                         name: Session::name_for_path(&state.tree.selected),
                         attached_clients,
                         working_directory: state.tree.selected.clone(),
