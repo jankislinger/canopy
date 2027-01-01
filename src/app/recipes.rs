@@ -1,7 +1,6 @@
 use super::AppState;
 use crate::action::{AppEvent, CommandTask, TaskResult};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use ratatui::widgets::ListState;
 use std::path::PathBuf;
 use tokio::sync::mpsc::Sender;
 
@@ -63,7 +62,6 @@ pub struct RecipePrompt {
     pub listing: Option<String>,
     pub input: String,
     pub cursor: usize,
-    pub list_state: ListState,
     pub selected: Option<usize>,
     pub manually_selected: bool,
     pub arguments: String,
@@ -81,7 +79,6 @@ impl RecipePrompt {
             listing,
             input: String::new(),
             cursor: 0,
-            list_state: ListState::default(),
             selected: None,
             manually_selected: false,
             arguments: String::new(),

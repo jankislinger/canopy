@@ -43,6 +43,7 @@ impl AppState {
         let startup_logo_deadline = time::Instant::now() + Duration::from_secs(1);
         let mut startup_logo_visible = self.tree.initializing;
         let mut stash = None;
+        let mut widgets = ui::WidgetState::default();
         // When set, selected-project details are loaded once this instant passes.
         let mut selection_deadline: Option<time::Instant> = None;
         loop {
@@ -50,7 +51,7 @@ impl AppState {
                 if startup_logo_visible {
                     ui::draw_loading(f, &self.version.build);
                 } else {
-                    ui::draw(f, &mut self);
+                    ui::draw(f, &self, &mut widgets);
                 }
             })?;
             tokio::select! {

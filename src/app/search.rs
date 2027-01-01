@@ -1,6 +1,6 @@
 use super::AppState;
+use super::SessionWork;
 use crate::action::AppEvent;
-use crate::backend::sessions::Session;
 use crate::config::DisplayMode;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::path::PathBuf;
@@ -24,6 +24,7 @@ pub struct ActiveSessionProject {
     pub display: String,
     pub attached_clients: usize,
     pub window_count: usize,
+    pub work: Option<SessionWork>,
 }
 
 pub struct FuzzyResult {
@@ -79,8 +80,8 @@ impl AppState {
             .iter()
             .flat_map(|repository| &repository.projects)
             .filter_map(|project| {
-                let name = Session::name_for_path(&project.path);
-                let session = self.sessions.items.iter().find(|session| session.name == name)?;
+                let target = self.sessions.for_project(&project.path);
+                let session = target.session?;
                 let display = project
                     .path
                     .strip_prefix(&self.tree.home)
@@ -92,6 +93,7 @@ impl AppState {
                     display,
                     attached_clients: session.attached_clients,
                     window_count: session.windows.len(),
+                    work: target.work,
                 })
             })
             .collect();

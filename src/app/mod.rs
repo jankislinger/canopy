@@ -5,14 +5,14 @@ use crate::backend::Repository;
 use crate::backend::sessions::SessionBackend;
 use crate::config::Settings;
 use commands::Commands;
-use git::GitState;
+pub(crate) use git::GitState;
 use recipes::Recipes;
 use search::FuzzySearch;
-use sessions::Sessions;
+pub(crate) use sessions::{ProjectSession, Sessions};
 use std::path::PathBuf;
 use tokio::sync::mpsc::Sender;
-use tree::ProjectTree;
-use version::Version;
+pub(crate) use tree::ProjectTree;
+pub(crate) use version::Version;
 
 mod background;
 mod commands;
@@ -26,9 +26,10 @@ mod tests;
 mod tree;
 mod version;
 
-#[cfg(test)]
-pub use recipes::RecipePrompt;
+pub(crate) use commands::CommandPopup;
+pub(crate) use recipes::RecipePrompt;
 pub use search::ActiveSessions;
+pub(crate) use search::{ActiveSessionProject, FuzzyResult};
 pub use sessions::{Confirmation, SessionWork};
 
 pub struct AppState {
