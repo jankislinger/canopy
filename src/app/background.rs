@@ -30,14 +30,8 @@ impl AppState {
             TaskResult::SessionsLoaded { generation, result } => {
                 self.sessions.finish_refresh(generation, result);
             }
-            TaskResult::SessionStartFinished { path, result } => {
-                if result.is_err() {
-                    self.sessions.restart_refresh(tx);
-                }
-                self.finish_session_start(path, result)
-            }
-            TaskResult::SessionRestored { path, result } => {
-                self.status = self.sessions.finish_restore(path, result, tx);
+            TaskResult::SessionOperationFinished { generation, result, sessions } => {
+                self.finish_session_operation(generation, result, sessions, tx);
             }
             TaskResult::JustRecipesLoaded { generation, path, result } => {
                 let current = generation == self.selection_generation && path == self.tree.selected;

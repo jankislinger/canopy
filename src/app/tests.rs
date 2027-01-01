@@ -461,8 +461,8 @@ async fn successful_upgrade_asks_for_restart_and_hides_the_upgrade() {
 }
 
 #[cfg(unix)]
-#[test]
-fn confirmation_blocks_navigation_and_stops_the_original_session() {
+#[tokio::test]
+async fn confirmation_blocks_navigation_and_stops_the_original_session() {
     use std::{
         fs,
         os::unix::fs::PermissionsExt,
@@ -476,7 +476,21 @@ fn confirmation_blocks_navigation_and_stops_the_original_session() {
     let executable = temp.join("tmux");
     fs::write(
         &executable,
-        "#!/bin/sh\nif [ \"$1\" = list-sessions ]; then cat \"$0.list\"; fi\nif [ \"$1\" = kill-session ]; then printf '%s' \"$3\" > \"$0.stopped\"; fi\n",
+        r#"#!/bin/sh
+case "$1" in
+    list-sessions) if [ ! -f "$0.stopped" ]; then cat "$0.list"; fi ;;
+    kill-session)
+        touch "$0.waiting"
+        for i in $(seq 1 300); do
+            if [ -f "$0.release" ]; then
+                printf '%s' "$3" > "$0.stopped"
+                exit 0
+            fi
+            sleep 0.01
+        done
+        exit 1 ;;
+esac
+"#,
     )
     .unwrap();
     fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
@@ -499,8 +513,9 @@ fn confirmation_blocks_navigation_and_stops_the_original_session() {
     fs::write(temp.join("tmux.list"), format!("$1\t{name}\t{name}\t0\t/tmp\n")).unwrap();
     state.request_stop_session();
     let original = state.tree.selected.clone();
-    state.handle_confirmation_action(Action::Down);
-    state.handle_confirmation_action(Action::Start);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    state.handle_confirmation_action(Action::Down, tx.clone());
+    state.handle_confirmation_action(Action::Start, tx.clone());
     assert_eq!(state.tree.selected, original);
     assert_eq!(
         state.sessions.confirmation,
@@ -512,7 +527,50 @@ fn confirmation_blocks_navigation_and_stops_the_original_session() {
     );
     // A background refresh may change selection even while the prompt is open.
     state.tree.selected = project;
-    state.handle_confirmation_action(Action::Confirm);
+    let old_generation = state.sessions.refresh_generation;
+    state.handle_confirmation_action(Action::Confirm, tx.clone());
+    assert!(state.sessions.confirmation.is_none());
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !temp.join("tmux.waiting").exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // While the backend waits, input can still open a prompt and draw a frame.
+    let key = KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE);
+    assert!(
+        state.dispatch(AppEvent::Input(TerminalInput::Key(key)), false, tx.clone()).is_continue()
+    );
+    assert!(state.status.starts_with("No running session"));
+    let latest_status = state.status.clone();
+    for c in "/zzz".chars() {
+        let key = KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+        assert!(
+            state
+                .dispatch(AppEvent::Input(TerminalInput::Key(key)), false, tx.clone())
+                .is_continue()
+        );
+    }
+    assert!(state.fuzzy_results().is_empty());
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+    terminal.draw(|frame| crate::ui::draw(frame, &mut state)).unwrap();
+    let text: String =
+        terminal.backend().buffer().content.iter().map(|cell| cell.symbol()).collect();
+    assert!(text.contains("/ zzz"));
+    assert!(rx.try_recv().is_err());
+    let old_sessions = state.sessions.items.clone();
+    fs::write(temp.join("tmux.release"), "").unwrap();
+    let event = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await.unwrap().unwrap();
+    assert!(state.dispatch(event, false, tx.clone()).is_continue());
+    assert_eq!(state.status, latest_status);
+    assert!(state.sessions.items.is_empty());
+    state.handle_task_result(
+        TaskResult::SessionsLoaded { generation: old_generation, result: Ok(old_sessions) },
+        tx,
+    );
+    assert!(state.sessions.items.is_empty());
     assert_eq!(fs::read_to_string(temp.join("tmux.stopped")).unwrap(), "$1");
     assert!(state.sessions.confirmation.is_none());
     fs::remove_dir_all(temp).unwrap();
@@ -644,44 +702,15 @@ fn enter_does_not_open_a_session_that_is_still_starting() {
 }
 
 #[test]
-fn finished_start_reports_window_failures_and_then_counts_as_started() {
-    use crate::backend::sessions::CreatedSession;
-    let (home, repositories, _, _) = tree();
-    let repository = home.join("my-repo");
-    let mut state = AppState::with_repositories(
-        home,
-        repositories,
-        SessionBackend::new("/nonexistent-canopy-test-tmux"),
-        Settings::default(),
-        None,
-    );
-    let name = Session::name_for_path(&repository);
-    state.sessions.items.push(Session {
-        id: "$1".into(),
-        name: name.clone(),
-        attached_clients: 0,
-        working_directory: repository.clone(),
-        windows: Vec::new(),
-    });
-    state.sessions.work.insert(repository.clone(), SessionWork::Open);
-    let (tx, _rx) = tokio::sync::mpsc::channel(1);
-    state.handle_task_result(
-        TaskResult::SessionStartFinished {
-            path: repository.clone(),
-            result: Ok(CreatedSession {
-                name,
-                errors: vec!["my-repo failed to open window agent: timed out".into()],
-            }),
-        },
-        tx,
-    );
-    assert!(!state.sessions.work.contains_key(&repository));
-    assert!(state.status.contains("my-repo failed to open window agent: timed out"));
-    assert!(
-        state.status.contains(';'),
-        "switch should be attempted after the windows finish: {}",
-        state.status
-    );
+fn failed_listing_preserves_window_errors_and_never_switches_from_stale_data() {
+    let created = crate::backend::sessions::CreatedSession {
+        name: "my-repo".into(),
+        errors: vec!["my-repo failed to open window agent: timed out".into()],
+    };
+    let backend = SessionBackend::new("/nonexistent-canopy-test-tmux");
+    let error = super::sessions::finish_created(&backend, created, true).unwrap_err();
+    assert!(error.contains("agent: timed out; multiplexer is not available"));
+    assert!(!error.contains("cannot switch"));
 }
 
 #[cfg(unix)]
@@ -743,7 +772,15 @@ async fn opening_a_project_stays_starting_until_every_window_is_attempted() {
         "status: {}\nlog:\n{recorded}",
         state.status
     );
+    assert_eq!(state.sessions.items.len(), 1);
     assert_eq!(recorded.matches("new-session").count(), 1);
+    let first_list = recorded.find("list-sessions").unwrap();
+    let last_list = recorded.rfind("list-sessions").unwrap();
+    assert!(recorded.find("select-window").unwrap() < first_list);
+    assert!(first_list < last_list);
+    if let Some(switch) = recorded.find("switch-client -t $1") {
+        assert!(first_list < switch && switch < last_list);
+    }
     assert!(recorded.contains("-n terminal"));
     assert!(recorded.contains("-n git"));
     fs::remove_dir_all(root).unwrap();
@@ -802,4 +839,92 @@ fn listing_errors_are_distinct_from_recipe_text() {
     let text = "Could not list recipes: example".to_string();
     recipes.finish(2, path, Ok(Some(text.clone())), true);
     assert_eq!(recipes.listing, Some(Ok(text)));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn queued_multiplexer_operations_keep_their_targets_and_order() {
+    use std::{fs, os::unix::fs::PermissionsExt, process::Command};
+
+    // Supply TMUX only to this test, without changing other tests' environment.
+    const CHILD: &str = "CANOPY_TEST_QUEUED_OPERATIONS";
+    if std::env::var_os(CHILD).is_none() {
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env(CHILD, "1")
+            .env("TMUX", "test")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+
+    let root = std::env::temp_dir().join(format!("canopy-queue-{}", std::process::id()));
+    let project = root.join("repo");
+    fs::create_dir_all(&project).unwrap();
+    let project = project.canonicalize().unwrap();
+    let name = Session::name_for_path(&project);
+    let executable = root.join("tmux");
+    fs::write(
+        &executable,
+        format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> "$0.log"
+case "$1" in
+    list-sessions) printf '$7\t{name}\t{name}\t1\t/tmp\n' ;;
+    list-windows) printf '{name}\t3\t@42\t1\t1\tsh\tshell\t/tmp\n' ;;
+    rename-window|new-window|switch-client) ;;
+    *) exit 1 ;;
+esac
+"#
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut state = AppState::with_repositories(
+        root.clone(),
+        vec![Repository {
+            path: project.clone(),
+            projects: vec![Project::new(project.clone(), vec![ProjectKind::Git], None)],
+        }],
+        SessionBackend::new(&executable),
+        Settings::default(),
+        None,
+    );
+    state.tree.selected = project.clone();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    state.prepare_host(tx.clone());
+    let event = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await.unwrap().unwrap();
+    assert!(state.dispatch(event, false, tx.clone()).is_continue());
+    assert_eq!(state.sessions.items.len(), 1);
+    state.begin_session(tx.clone(), true);
+    state.activate_window(3, tx.clone());
+    state.open_host_window(tx.clone());
+    let generation = state.sessions.refresh_generation;
+    state.sessions.request_refresh(tx.clone());
+    assert_eq!(generation, state.sessions.refresh_generation);
+    state.tree.selected = root.clone();
+    state.preview_selection();
+    state.status = "New selection".into();
+    for _ in 0..3 {
+        let event = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await.unwrap().unwrap();
+        assert!(state.dispatch(event, false, tx.clone()).is_continue());
+        assert_eq!(state.status, "New selection");
+    }
+    assert!(state.sessions.pending.is_empty());
+    let log = fs::read_to_string(root.join("tmux.log")).unwrap();
+    assert!(log.starts_with("rename-window canopy\nlist-sessions"));
+    let targets: Vec<_> = log
+        .lines()
+        .filter(|line| line.starts_with("switch-client") || line.starts_with("new-window"))
+        .collect();
+    assert_eq!(
+        targets,
+        [
+            "switch-client -t $7",
+            "switch-client -t $7:@42",
+            &format!("new-window -n repo -c {}", project.display())
+        ]
+    );
+    fs::remove_dir_all(root).unwrap();
 }

@@ -17,10 +17,7 @@ impl AppState {
         rx: &mut Receiver<AppEvent>,
         tx: Sender<AppEvent>,
     ) -> color_eyre::Result<()> {
-        if let Err(error) = self.sessions.prepare_host() {
-            self.status = error.to_string();
-        }
-        self.sessions.request_refresh(tx.clone());
+        self.prepare_host(tx.clone());
         if self.tree.initializing {
             let root = self.tree.home.clone();
             let user_home = self.user_home.clone();
@@ -140,7 +137,7 @@ impl AppState {
                 _ => {}
             }
         } else if self.sessions.confirmation.is_some() {
-            self.handle_confirmation_action(action);
+            self.handle_confirmation_action(action, tx);
         } else if let Some(popup) = self.commands.popup.as_mut() {
             match action {
                 Action::Test if popup.success.is_some() => self.run_command(CommandKind::Test, tx),
@@ -191,7 +188,7 @@ impl AppState {
             }
             Action::ToggleHidden => self.toggle_hidden(tx),
             Action::Open => self.begin_session(tx, true),
-            Action::NewWindow => self.open_host_window(),
+            Action::NewWindow => self.open_host_window(tx),
             Action::Start => self.begin_session(tx, false),
             Action::Stop => self.request_stop_session(),
             Action::Confirm => {}
@@ -209,7 +206,7 @@ impl AppState {
             Action::OpenWindowPrefix => self.begin_window_shortcut(),
             Action::WindowDigit(index) => {
                 if waiting_for_digit {
-                    self.activate_window(index);
+                    self.activate_window(index, tx);
                 }
             }
         }

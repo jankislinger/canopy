@@ -79,13 +79,10 @@ pub enum TaskResult {
         generation: u64,
         result: Result<Vec<crate::backend::sessions::Session>, String>,
     },
-    SessionStartFinished {
-        path: std::path::PathBuf,
-        result: Result<crate::backend::sessions::CreatedSession, String>,
-    },
-    SessionRestored {
-        path: std::path::PathBuf,
-        result: crate::backend::sessions::RestoredSession,
+    SessionOperationFinished {
+        generation: u64,
+        result: Result<Option<String>, String>,
+        sessions: Option<Vec<crate::backend::sessions::Session>>,
     },
     JustRecipesLoaded {
         generation: u64,
