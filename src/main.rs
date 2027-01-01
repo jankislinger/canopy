@@ -6,10 +6,6 @@ mod ui;
 
 use canopy::{action, backend, fuzzy};
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
 use tokio::sync::mpsc;
 
 #[tokio::main]
@@ -61,16 +57,17 @@ async fn main() -> color_eyre::Result<()> {
     };
     let mut terminal = ratatui::try_init()?;
     let (tx, mut rx) = mpsc::channel(8);
-    let shutdown = Arc::new(AtomicBool::new(false));
     let listener = tokio::task::spawn_blocking({
         let tx = tx.clone();
-        let shutdown = shutdown.clone();
-        move || event::listen(tx, shutdown)
+        move || event::listen(tx)
     });
     let state = app::AppState::new(root, user_home, settings, settings_error);
     let result = state.run(&mut terminal, &mut rx, tx).await;
-    ratatui::try_restore()?;
-    shutdown.store(true, Ordering::Relaxed);
-    listener.await??;
+    // Wake a listener blocked on a full channel before joining it, even on draw errors.
+    drop(rx);
+    let restored = ratatui::try_restore();
+    let stopped = listener.await;
+    restored?;
+    stopped??;
     result
 }
