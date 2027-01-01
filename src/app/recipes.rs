@@ -1,5 +1,5 @@
 use super::AppState;
-use crate::action::{Action, CommandTask};
+use crate::action::{AppEvent, CommandTask, TaskResult};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::widgets::ListState;
 use std::path::PathBuf;
@@ -42,7 +42,7 @@ impl Recipes {
     }
 }
 
-pub(super) fn request_listing(path: PathBuf, generation: u64, tx: Sender<Action>) {
+pub(super) fn request_listing(path: PathBuf, generation: u64, tx: Sender<AppEvent>) {
     tokio::spawn(async move {
         let load_path = path.clone();
         let result =
@@ -50,7 +50,9 @@ pub(super) fn request_listing(path: PathBuf, generation: u64, tx: Sender<Action>
                 .await
                 .map_err(|error| error.to_string())
                 .and_then(|result| result);
-        let _ = tx.send(Action::JustRecipesLoaded { generation, path, result }).await;
+        let _ = tx
+            .send(AppEvent::Background(TaskResult::JustRecipesLoaded { generation, path, result }))
+            .await;
     });
 }
 
@@ -188,7 +190,7 @@ impl RecipePrompt {
 }
 
 impl AppState {
-    pub(super) fn open_recipe_prompt(&mut self, tx: Sender<Action>) {
+    pub(super) fn open_recipe_prompt(&mut self, tx: Sender<AppEvent>) {
         if self.tree.selected_project().is_none() {
             self.status = "Select a project to run Just recipes".into();
             return;
@@ -208,7 +210,7 @@ impl AppState {
         ));
     }
 
-    pub(super) fn handle_recipe_key(&mut self, key: KeyEvent, tx: Sender<Action>) {
+    pub(super) fn handle_recipe_key(&mut self, key: KeyEvent, tx: Sender<AppEvent>) {
         if key.code == KeyCode::Esc
             || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
         {
@@ -288,7 +290,7 @@ impl AppState {
         }
     }
 
-    fn submit_recipe(&mut self, tx: Sender<Action>) {
+    fn submit_recipe(&mut self, tx: Sender<AppEvent>) {
         let Some(prompt) = self.recipes.prompt.as_mut() else {
             return;
         };

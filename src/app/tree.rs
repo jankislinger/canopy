@@ -1,5 +1,5 @@
 use super::AppState;
-use crate::action::Action;
+use crate::action::{AppEvent, TaskResult};
 use crate::backend::{Project, ProjectKind, Repository};
 use crate::config::{DisplayMode, Settings};
 use ratatui::widgets::ListState;
@@ -197,7 +197,7 @@ impl ProjectTree {
 
 impl AppState {
     /// Starts a background scan of the project tree.
-    pub(super) fn request_project_scan(&mut self, tx: Sender<Action>) {
+    pub(super) fn request_project_scan(&mut self, tx: Sender<AppEvent>) {
         if self.tree.scan_pending {
             return;
         }
@@ -217,12 +217,14 @@ impl AppState {
             .await
             .map_err(|error| error.to_string())
             .and_then(|result| result.map_err(|error| error.to_string()));
-            let _ = tx.send(Action::ProjectsLoaded { generation, result }).await;
+            let _ = tx
+                .send(AppEvent::Background(TaskResult::ProjectsLoaded { generation, result }))
+                .await;
         });
         self.status = "Scanning projects...".into();
     }
 
-    pub(super) fn toggle_hidden(&mut self, tx: Sender<Action>) {
+    pub(super) fn toggle_hidden(&mut self, tx: Sender<AppEvent>) {
         self.tree.show_hidden = !self.tree.show_hidden;
         let visible = self.tree.visible_rows(&self.settings);
         if !visible.iter().any(|row| row.path == self.tree.selected) {

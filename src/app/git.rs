@@ -1,4 +1,4 @@
-use crate::action::Action;
+use crate::action::{AppEvent, TaskResult};
 use crate::backend::Project;
 use crate::backend::git::GitStatus;
 use std::collections::HashMap;
@@ -34,13 +34,15 @@ impl GitState {
     }
 }
 
-pub(super) fn request_status(path: PathBuf, generation: u64, tx: Sender<Action>) {
+pub(super) fn request_status(path: PathBuf, generation: u64, tx: Sender<AppEvent>) {
     let load_path = path.clone();
     tokio::spawn(async move {
         let result = tokio::task::spawn_blocking(move || GitStatus::load(&load_path))
             .await
             .map_err(|error| error.to_string())
             .and_then(|result| result);
-        let _ = tx.send(Action::GitStatusLoaded { generation, path, result }).await;
+        let _ = tx
+            .send(AppEvent::Background(TaskResult::GitStatusLoaded { generation, path, result }))
+            .await;
     });
 }

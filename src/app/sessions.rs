@@ -1,5 +1,5 @@
 use super::AppState;
-use crate::action::Action;
+use crate::action::{Action, AppEvent, TaskResult};
 use crate::backend::sessions::{
     CreatedSession, PreparedSession, RestoredSession, Session, SessionBackend,
 };
@@ -64,53 +64,22 @@ impl AppState {
         self.sessions.items.iter().find(|session| session.name == name)
     }
 
-    pub(super) fn handle_window_shortcut(&mut self, action: Action) -> Option<Action> {
-        if self.sessions.open_window_pending {
-            match action {
-                Action::WindowDigit(index) => {
-                    self.sessions.open_window_pending = false;
-                    self.activate_window(index);
-                    return None;
-                }
-                Action::Resize
-                | Action::SessionsLoaded { .. }
-                | Action::GitStatusLoaded { .. }
-                | Action::JustRecipesLoaded { .. }
-                | Action::ProjectsCached { .. }
-                | Action::ProjectsLoaded { .. }
-                | Action::UpdateChecked { .. }
-                | Action::CommandOutput { .. }
-                | Action::CommandFinished { .. }
-                | Action::SessionStartFinished { .. }
-                | Action::SessionRestored { .. } => {}
-                _ => {
-                    self.sessions.open_window_pending = false;
-                    self.status.clear();
-                }
-            }
-        }
-        match action {
-            Action::OpenWindowPrefix => {
-                if let Some(work) = self.sessions.work.get(&self.tree.selected) {
-                    self.status = format!("Session is still {}", work.status());
-                } else if self.selected_session().is_some() {
-                    self.sessions.open_window_pending = true;
-                    let (label, range) = match self.sessions.backend.multiplexer() {
-                        crate::backend::sessions::Multiplexer::Tmux => ("tmux", "0–9"),
-                        crate::backend::sessions::Multiplexer::Rex => ("rex", "1–9"),
-                    };
-                    self.status = format!("Open window: press {label} index {range} (Esc cancels)");
-                } else {
-                    self.status = "No running session for this project; Enter creates one".into();
-                }
-                None
-            }
-            Action::WindowDigit(_) => None,
-            action => Some(action),
+    pub(super) fn begin_window_shortcut(&mut self) {
+        if let Some(work) = self.sessions.work.get(&self.tree.selected) {
+            self.status = format!("Session is still {}", work.status());
+        } else if self.selected_session().is_some() {
+            self.sessions.open_window_pending = true;
+            let (label, range) = match self.sessions.backend.multiplexer() {
+                crate::backend::sessions::Multiplexer::Tmux => ("tmux", "0–9"),
+                crate::backend::sessions::Multiplexer::Rex => ("rex", "1–9"),
+            };
+            self.status = format!("Open window: press {label} index {range} (Esc cancels)");
+        } else {
+            self.status = "No running session for this project; Enter creates one".into();
         }
     }
 
-    fn activate_window(&mut self, index: usize) {
+    pub(super) fn activate_window(&mut self, index: usize) {
         let Some(session) = self.selected_session() else {
             self.status = "No running session for this project".into();
             return;
@@ -141,7 +110,7 @@ impl AppState {
     }
 
     /// Opens a project or starts or restores its session in the background.
-    pub(super) fn begin_session(&mut self, tx: Sender<Action>, switch: bool) {
+    pub(super) fn begin_session(&mut self, tx: Sender<AppEvent>, switch: bool) {
         let Some(name) = self.selected_session_name() else {
             return;
         };
@@ -184,14 +153,16 @@ impl AppState {
             .await
             .map_err(|error| error.to_string())
             .and_then(|result| result.map_err(|error| error.to_string()));
-            let action = match result {
-                Ok(PreparedSession::Restored(result)) => Action::SessionRestored { path, result },
-                Ok(PreparedSession::Created(created)) => {
-                    Action::SessionStartFinished { path, result: Ok(created) }
+            let result = match result {
+                Ok(PreparedSession::Restored(result)) => {
+                    TaskResult::SessionRestored { path, result }
                 }
-                Err(error) => Action::SessionStartFinished { path, result: Err(error) },
+                Ok(PreparedSession::Created(created)) => {
+                    TaskResult::SessionStartFinished { path, result: Ok(created) }
+                }
+                Err(error) => TaskResult::SessionStartFinished { path, result: Err(error) },
             };
-            let _ = tx.send(action).await;
+            let _ = tx.send(AppEvent::Background(result)).await;
         });
     }
 
@@ -250,7 +221,7 @@ impl AppState {
         }
     }
 
-    pub(super) fn handle_confirmation_action(&mut self, action: Action, tx: Sender<Action>) {
+    pub(super) fn handle_confirmation_action(&mut self, action: Action) {
         match action {
             Action::Confirm => {
                 if let Some(Confirmation::StopSession { name, id, .. }) =
@@ -263,9 +234,7 @@ impl AppState {
                 self.sessions.confirmation = None;
                 self.status.clear();
             }
-            action => {
-                let _ = self.handle_background_action(action, tx);
-            }
+            _ => {}
         }
     }
 
@@ -308,7 +277,7 @@ impl Sessions {
         }
     }
 
-    pub(super) fn restart_refresh(&mut self, tx: Sender<Action>) {
+    pub(super) fn restart_refresh(&mut self, tx: Sender<AppEvent>) {
         self.refresh_pending = false;
         self.request_refresh(tx);
     }
@@ -317,7 +286,7 @@ impl Sessions {
         &mut self,
         path: PathBuf,
         result: RestoredSession,
-        tx: Sender<Action>,
+        tx: Sender<AppEvent>,
     ) -> String {
         self.work.remove(&path);
         self.restart_refresh(tx);
@@ -331,7 +300,7 @@ impl Sessions {
     }
 
     /// Refreshes multiplexer sessions without blocking the application event loop.
-    pub(super) fn request_refresh(&mut self, tx: Sender<Action>) {
+    pub(super) fn request_refresh(&mut self, tx: Sender<AppEvent>) {
         if self.refresh_pending {
             return;
         }
@@ -346,7 +315,9 @@ impl Sessions {
             .await
             .map_err(|error| error.to_string())
             .and_then(|result| result);
-            let _ = tx.send(Action::SessionsLoaded { generation, result }).await;
+            let _ = tx
+                .send(AppEvent::Background(TaskResult::SessionsLoaded { generation, result }))
+                .await;
         });
     }
 }
