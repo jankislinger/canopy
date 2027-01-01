@@ -40,7 +40,11 @@ Press `r` to refresh discovery after adding projects or changing project files. 
 
 ## Sessions and windows
 
-Each project workspace is a persistent tmux session rooted in that project's directory. Creating a session opens four windows:
+Canopy names sessions with a `canopy-` prefix, a readable directory name and a hash of the full canonical project path. Projects with the same directory name get separate sessions. Symlinks to the same project share a session.
+
+Canopy marks its tmux sessions with the `@canopy-project` option. Older sessions and manually created sessions without that marker stay untouched. You can still access them directly through tmux.
+
+Creating a project session opens four windows in the project directory.
 
 | Window | What runs there |
 | --- | --- |

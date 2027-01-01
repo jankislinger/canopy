@@ -80,6 +80,7 @@ fn resolve_rex_executable() -> PathBuf {
 /// A tmux session known to the local tmux server.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Session {
+    pub id: String,
     pub name: String,
     pub attached_clients: usize,
     pub working_directory: PathBuf,
@@ -179,7 +180,7 @@ impl SessionBackend {
         self
     }
 
-    /// Lists sessions currently known to the multiplexer server.
+    /// Lists sessions for project lookup. Excludes unmarked tmux sessions.
     pub fn list(&self) -> Result<Vec<Session>, SessionError> {
         match self.multiplexer {
             Multiplexer::Tmux => self.tmux_list(),
@@ -187,9 +188,13 @@ impl SessionBackend {
         }
     }
 
+    fn tmux_projects(&self) -> Result<Vec<Session>, SessionError> {
+        let listing = self.list_sessions("#{session_id}\t#{@canopy-project}\t#{session_name}\t#{session_attached}\t#{session_path}")?;
+        Session::parse_listing(&listing)
+    }
+
     fn tmux_list(&self) -> Result<Vec<Session>, SessionError> {
-        let output = self.list_sessions("#{session_name}\t#{session_attached}\t#{session_path}")?;
-        let mut sessions = Session::parse_listing(&output)?;
+        let mut sessions = self.tmux_projects()?;
         if !sessions.is_empty() {
             let windows = self.command(["list-windows", "-a", "-F", WINDOW_LIST_FORMAT])?;
             for line in windows.lines().filter(|line| !line.trim().is_empty()) {
@@ -236,33 +241,41 @@ impl SessionBackend {
         let project = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned();
         let directory = path.display().to_string();
         let mut errors = Vec::new();
-        let mut opened = false;
-        for (index, (window, command)) in
-            default_windows(editor_command, agent_command).into_iter().enumerate()
-        {
-            let mut args = if index == 0 {
-                vec!["new-session".into(), "-d".into(), "-s".into(), name.clone()]
-            } else {
-                vec!["new-window".into(), "-t".into(), format!("={name}:")]
+        let mut session_id: Option<String> = None;
+        for (window, command) in default_windows(editor_command, agent_command) {
+            // If the first window fails, retry creation with the next one.
+            // Never add a window to a session located by name.
+            let mut args = match &session_id {
+                Some(id) => vec!["new-window".into(), "-t".into(), format!("{id}:")],
+                None => vec![
+                    "new-session".into(),
+                    "-d".into(),
+                    "-P".into(),
+                    "-F".into(),
+                    "#{session_id}".into(),
+                    "-s".into(),
+                    name.clone(),
+                ],
             };
             args.extend(window_args(window, &directory, command));
             match self.command_owned(args) {
-                Ok(_) => opened = true,
-                Err(error) => {
-                    if index == 0 && failure_reason(&error).starts_with("duplicate session: ") {
-                        return Err(error);
-                    }
-                    errors.push(format!(
-                        "{project} failed to open window {window}: {}",
-                        failure_reason(&error)
-                    ));
+                Ok(output) if session_id.is_none() => {
+                    let id = tmux_id(output.trim())?;
+                    self.command(["set-option", "-t", id, "@canopy-project", &name])?;
+                    session_id = Some(id.to_owned());
                 }
+                Ok(_) => {}
+                Err(error) if failure_reason(&error).starts_with("duplicate session: ") => {
+                    return Err(error);
+                }
+                Err(error) => errors.push(format!(
+                    "{project} failed to open window {window}: {}",
+                    failure_reason(&error)
+                )),
             }
         }
-        // `new-window` activates the window it creates; start from the first one.
-        if opened
-            && let Err(error) =
-                self.command_owned(vec!["select-window".into(), "-t".into(), format!("={name}:^")])
+        if let Some(id) = session_id
+            && let Err(error) = self.command(["select-window", "-t", &format!("{id}:^")])
         {
             errors.push(format!("{project} failed to open window: {}", failure_reason(&error)));
         }
@@ -296,11 +309,8 @@ impl SessionBackend {
             SessionError::Command(format!("cannot resolve {}: {error}", project_path.display()))
         })?;
         let name = Session::name_for_path(&path);
-        let sessions = self.list_sessions("#{session_id} #{session_name}")?;
-        if let Some(id) = sessions.lines().find_map(|line| {
-            let (id, session_name) = line.split_once(' ')?;
-            (session_name == name).then_some(id)
-        }) {
+        if let Some(session) = self.tmux_projects()?.into_iter().find(|s| s.name == name) {
+            let id = &session.id;
             let defaults = default_windows(editor_command, agent_command);
             Ok(PreparedSession::Restored(self.restore(&path, name, id, &defaults)?))
         } else {
@@ -493,21 +503,38 @@ impl SessionBackend {
         Ok(changed)
     }
 
-    /// Switches to the exact session, preserving its active window and pane.
-    pub fn switch_to(&self, session_name: &str) -> Result<(), SessionError> {
+    fn verify_target(&self, name: &str, id: &str) -> Result<(), SessionError> {
+        let matches = match self.multiplexer {
+            Multiplexer::Tmux => self.tmux_projects()?.iter().any(|s| s.name == name && s.id == id),
+            Multiplexer::Rex => self.rex_session_id(name)? == id,
+        };
+        if !matches {
+            return Err(SessionError::Command(format!("session changed or disappeared: {name}")));
+        }
+        Ok(())
+    }
+
+    /// Switches to the captured session, preserving its active pane unless a window is requested.
+    pub fn switch_to(
+        &self,
+        name: &str,
+        id: &str,
+        window: Option<&str>,
+    ) -> Result<(), SessionError> {
         match self.multiplexer {
             Multiplexer::Tmux => {
                 if std::env::var_os("TMUX").is_none() {
                     return Err(SessionError::OutsideTmux);
                 }
-                self.command_owned(vec![
-                    "switch-client".into(),
-                    "-t".into(),
-                    format!("={session_name}"),
-                ])
-                .map(|_| ())
+                self.verify_target(name, id)?;
+                let target =
+                    window.map_or_else(|| id.to_owned(), |window| format!("{id}:{window}"));
+                self.command(["switch-client", "-t", &target]).map(|_| ())
             }
-            Multiplexer::Rex => self.rex_switch_to(session_name, None),
+            Multiplexer::Rex => {
+                self.verify_target(name, id)?;
+                self.rex_switch_to(id, window)
+            }
         }
     }
 
@@ -548,35 +575,12 @@ impl SessionBackend {
         }
     }
 
-    /// Switches the current client to a specific window in an exact session.
-    pub fn switch_to_window(
-        &self,
-        session_name: &str,
-        window_id: &str,
-    ) -> Result<(), SessionError> {
+    /// Stop only the session that was shown when confirmation opened.
+    pub fn stop(&self, name: &str, id: &str) -> Result<(), SessionError> {
+        self.verify_target(name, id)?;
         match self.multiplexer {
-            Multiplexer::Tmux => {
-                if std::env::var_os("TMUX").is_none() {
-                    return Err(SessionError::OutsideTmux);
-                }
-                self.command_owned(vec![
-                    "switch-client".into(),
-                    "-t".into(),
-                    format!("={session_name}:{window_id}"),
-                ])
-                .map(|_| ())
-            }
-            Multiplexer::Rex => self.rex_switch_to(session_name, Some(window_id)),
-        }
-    }
-
-    /// Stops and removes a session.
-    pub fn stop(&self, session_name: &str) -> Result<(), SessionError> {
-        match self.multiplexer {
-            Multiplexer::Tmux => self
-                .command_owned(vec!["kill-session".into(), "-t".into(), session_name.into()])
-                .map(|_| ()),
-            Multiplexer::Rex => self.rex_stop(session_name),
+            Multiplexer::Tmux => self.command(["kill-session", "-t", id]).map(|_| ()),
+            Multiplexer::Rex => self.rex_stop(id),
         }
     }
 
@@ -589,8 +593,8 @@ impl SessionBackend {
                     return Err(SessionError::OutsideTmux);
                 }
                 self.command(["rename-window", "canopy"])?;
-                let sessions = self.list()?;
-                if sessions.len() == 1 && sessions[0].name == "0" {
+                let names = self.list_sessions("#{session_name}")?;
+                if names.lines().eq(["0"]) {
                     self.command(["rename-session", "-t", "=0", "main"])?;
                 }
                 Ok(())
@@ -668,6 +672,7 @@ impl SessionBackend {
             let windows = self.rex_session_windows(&raw.session_id)?;
             sessions.push(Session {
                 name: raw.label,
+                id: raw.session_id.clone(),
                 attached_clients: attached.get(&raw.session_id).copied().unwrap_or(0),
                 working_directory: PathBuf::new(),
                 windows,
@@ -691,43 +696,22 @@ impl SessionBackend {
     /// server is busy or restarting), which would leave the session running
     /// even though the user confirmed the stop. Retry a few times and only
     /// report success once the session no longer appears in the listing.
-    fn rex_stop(&self, session_name: &str) -> Result<(), SessionError> {
-        const ATTEMPTS: usize = 3;
-        let mut last_error: Option<SessionError> = None;
-        for attempt in 0..ATTEMPTS {
+    fn rex_stop(&self, id: &str) -> Result<(), SessionError> {
+        let mut error = SessionError::Command(format!("session {id} still exists after kill"));
+        for attempt in 0..3 {
             if attempt > 0 {
                 std::thread::sleep(Duration::from_millis(250));
             }
-            match self.rex_session_id(session_name) {
-                Ok(session_id) => {
-                    match self.command_owned(vec!["session".into(), "kill".into(), session_id]) {
-                        Ok(_) => match self.rex_list_sessions() {
-                            Ok(sessions) if !sessions.iter().any(|s| s.label == session_name) => {
-                                return Ok(());
-                            }
-                            Ok(_) => {
-                                last_error = Some(SessionError::Command(format!(
-                                    "session {session_name} still exists after kill"
-                                )));
-                            }
-                            Err(error) => last_error = Some(error),
-                        },
-                        Err(error) => last_error = Some(error),
-                    }
-                }
-                // The session is already gone (for example a previous attempt
-                // killed it but verification failed): treat that as stopped.
-                Err(SessionError::Command(message))
-                    if message.starts_with("can't find session: ") && attempt > 0 =>
-                {
-                    return Ok(());
-                }
-                Err(error) => return Err(error),
+            if let Err(failure) = self.command(["session", "kill", id]) {
+                error = failure;
+            }
+            match self.rex_list_sessions() {
+                Ok(sessions) if !sessions.iter().any(|s| s.session_id == id) => return Ok(()),
+                Err(failure) => error = failure,
+                _ => {}
             }
         }
-        Err(last_error.unwrap_or_else(|| {
-            SessionError::Command(format!("could not stop session {session_name}"))
-        }))
+        Err(error)
     }
 
     fn rex_create(
@@ -954,15 +938,10 @@ impl SessionBackend {
         Ok(result)
     }
 
-    fn rex_switch_to(
-        &self,
-        session_name: &str,
-        window_id: Option<&str>,
-    ) -> Result<(), SessionError> {
+    fn rex_switch_to(&self, session_id: &str, window_id: Option<&str>) -> Result<(), SessionError> {
         if std::env::var_os("REX_BLOCK").is_none() {
             return Err(SessionError::OutsideRex);
         }
-        let session_id = self.rex_session_id(session_name)?;
         let mut args =
             vec!["do".into(), "session.select".into(), format!("session_id={session_id}")];
         if let Some(wid) = window_id {
@@ -1145,39 +1124,30 @@ fn kill_child(child: &std::process::Child) {
     }
 }
 
-fn sanitize_name(name: &str) -> String {
-    name.chars()
-        .map(|character| {
-            if character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.') {
-                character
-            } else {
-                '-'
-            }
-        })
-        .collect()
+fn tmux_id(value: &str) -> Result<&str, SessionError> {
+    if value.strip_prefix('$').is_some_and(|id| id.parse::<u64>().is_ok()) {
+        Ok(value)
+    } else {
+        Err(SessionError::InvalidListing(value.into()))
+    }
 }
 
 impl Session {
-    /// Derives a readable tmux session name from a project path.
-    ///
-    /// A repository root is named after its directory. A project below a Git
-    /// repository is named `repository/project`.
+    /// Include the full canonical path in the digest, even for nested projects.
     pub fn name_for_path(path: &Path) -> String {
-        let project_name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
-        let mut current = Some(path);
-        while let Some(directory) = current {
-            if super::git::is_git_checkout(directory) {
-                let repository_name =
-                    directory.file_name().unwrap_or(directory.as_os_str()).to_string_lossy();
-                return if directory == path {
-                    sanitize_name(&repository_name)
-                } else {
-                    format!("{}/{}", sanitize_name(&repository_name), sanitize_name(&project_name))
-                };
-            }
-            current = directory.parent();
-        }
-        sanitize_name(&project_name)
+        use sha2::{Digest, Sha256};
+        let canonical = path.canonicalize().ok();
+        let path = canonical.as_deref().unwrap_or(path);
+        let digest = format!("{:x}", Sha256::digest(path.as_os_str().as_encoded_bytes()));
+        let label: String = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .chars()
+            .take(32)
+            .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '-' })
+            .collect();
+        format!("canopy-{label}-{}", &digest[..32])
     }
 
     fn parse_listing(listing: &str) -> Result<Vec<Self>, SessionError> {
@@ -1185,7 +1155,10 @@ impl Session {
             .lines()
             .filter(|line| !line.trim().is_empty())
             .map(|line| {
-                let mut fields = line.splitn(3, '\t');
+                let mut fields = line.splitn(5, '\t');
+                let id = tmux_id(fields.next().unwrap_or_default())?;
+                let owner =
+                    fields.next().ok_or_else(|| SessionError::InvalidListing(line.into()))?;
                 let name =
                     fields.next().ok_or_else(|| SessionError::InvalidListing(line.into()))?;
                 let attached = fields
@@ -1196,13 +1169,15 @@ impl Session {
                     .next()
                     .filter(|value| !value.is_empty())
                     .ok_or_else(|| SessionError::InvalidListing(line.into()))?;
-                Ok(Self {
+                Ok((owner == name && !owner.is_empty()).then(|| Self {
+                    id: id.into(),
                     name: name.into(),
                     attached_clients: attached,
                     working_directory: path.into(),
                     windows: Vec::new(),
-                })
+                }))
             })
+            .filter_map(Result::transpose)
             .collect()
     }
 }
@@ -1237,37 +1212,54 @@ impl Window {
 mod tests {
     use super::*;
     #[test]
-    fn session_names_use_repository_and_project_names() {
-        let root = std::env::temp_dir().join("my-monorepo");
-        std::fs::create_dir_all(root.join(".git")).unwrap();
-        let project = root.join("my-utils");
-        std::fs::create_dir_all(&project).unwrap();
-        assert_eq!(Session::name_for_path(&root), "my-monorepo");
-        assert_eq!(Session::name_for_path(&project), "my-monorepo/my-utils");
-        let _ = std::fs::remove_dir_all(root);
-
-        let worktree = std::env::temp_dir().join("my-worktree");
-        std::fs::create_dir_all(&worktree).unwrap();
-        std::fs::write(worktree.join(".git"), "gitdir: /tmp/repo.git/worktrees/my-worktree\n")
-            .unwrap();
-        assert_eq!(Session::name_for_path(&worktree), "my-worktree");
-        let _ = std::fs::remove_dir_all(worktree);
+    fn names_distinguish_collisions_and_avoid_tmux_syntax() {
+        let paths = [
+            "/a/repo",
+            "/b/repo",
+            "/a/repo/services/api",
+            "/a/repo/tools/api",
+            "/a/my repo",
+            "/a/my-repo",
+            "/a/my.repo",
+            "/a/my:repo",
+            "/a/myére po",
+        ];
+        let names = paths.map(|p| Session::name_for_path(Path::new(p)));
+        assert_eq!(names.iter().collect::<BTreeSet<_>>().len(), paths.len());
+        assert!(names.iter().all(|n| n.starts_with("canopy-")
+            && n.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))));
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn aliases_share_a_session_name() {
+        let dir = std::env::temp_dir().join(format!("canopy-alias-{}", std::process::id()));
+        let project = dir.join("repo");
+        let alias = dir.join("other");
+        std::fs::create_dir_all(&project).unwrap();
+        std::os::unix::fs::symlink(&project, &alias).unwrap();
+        assert_eq!(Session::name_for_path(&alias), Session::name_for_path(&project));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn parses_session_listing() {
-        let sessions =
-            Session::parse_listing("editor\t1\t/home/jan/project\nidle\t0\t/home/jan/other\n")
-                .unwrap();
+        let sessions = Session::parse_listing(
+            "$1\teditor\teditor\t1\t/home/jan/project\n$2\tidle\tidle\t0\t/home/jan/other\n",
+        )
+        .unwrap();
         assert_eq!(
             sessions,
             vec![
                 Session {
+                    id: "$1".into(),
                     name: "editor".into(),
                     attached_clients: 1,
                     working_directory: "/home/jan/project".into(),
                     windows: Vec::new(),
                 },
                 Session {
+                    id: "$2".into(),
                     name: "idle".into(),
                     attached_clients: 0,
                     working_directory: "/home/jan/other".into(),
@@ -1319,7 +1311,7 @@ mod tests {
         // tests run concurrently. The fake executable rejects window targets.
         const EXECUTABLE_ENV: &str = "CANOPY_TEST_SESSION_SWITCH_EXECUTABLE";
         if let Some(executable) = std::env::var_os(EXECUTABLE_ENV) {
-            SessionBackend::new(executable).switch_to("project").unwrap();
+            SessionBackend::new(executable).switch_to("project", "$7", None).unwrap();
             return;
         }
         let temp = std::env::temp_dir().join(format!(
@@ -1328,7 +1320,7 @@ mod tests {
         ));
         fs::create_dir_all(&temp).unwrap();
         let executable = temp.join("tmux");
-        fs::write(&executable, "#!/bin/sh\n[ \"$#\" = 3 ] && [ \"$1\" = switch-client ] && [ \"$2\" = -t ] && [ \"$3\" = '=project' ]\n").unwrap();
+        fs::write(&executable, "#!/bin/sh\nif [ \"$1\" = list-sessions ]; then printf '$7\\tproject\\tproject\\t0\\t/tmp\\n'; exit; fi\n[ \"$#\" = 3 ] && [ \"$1\" = switch-client ] && [ \"$2\" = -t ] && [ \"$3\" = '$7' ]\n").unwrap();
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
         let output = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "backend::sessions::tests::switch_to_preserves_the_active_window"])
@@ -1420,7 +1412,7 @@ mod tests {
         let executable = temp.join("tmux");
         fs::write(&executable, concat!(
             "#!/bin/sh\ncase \"$1\" in\n",
-            "list-sessions) printf 'project\\t1\\t/tmp/project\\nother\\t0\\t/tmp/other\\n' ;;\n",
+            "list-sessions) printf '$1\\tproject\\tproject\\t1\\t/tmp/project\\n$2\\tother\\tother\\t0\\t/tmp/other\\n' ;;\n",
             "list-windows) [ \"$2\" = -a ] || exit 1\n",
             "printf 'project\\t3\\t@2\\t0\\t1\\tcodex\\tagent\\t/tmp/project\\n",
             "other\\t0\\t@3\\t1\\t2\\tbash\\tterminal\\t/tmp/other\\n",
@@ -1510,7 +1502,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn prepare_host_session_renames_window_and_default_session() {
-        let recorded = prepare_host_session_with_listing("0\t1\t/tmp\n", Some("/tmp/tmux,1,0"));
+        let recorded = prepare_host_session_with_listing("0\n", Some("/tmp/tmux,1,0"));
         assert!(recorded.lines().any(|line| line == "rename-window canopy"));
         assert!(recorded.lines().any(|line| line == "rename-session -t =0 main"));
     }
@@ -1518,13 +1510,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn prepare_host_session_skips_session_rename_when_not_only_default() {
-        let named = prepare_host_session_with_listing("main\t1\t/tmp\n", Some("/tmp/tmux,1,0"));
+        let named = prepare_host_session_with_listing("main\n", Some("/tmp/tmux,1,0"));
         assert!(named.lines().any(|line| line == "rename-window canopy"));
         assert!(!named.contains("rename-session"));
-        let extra = prepare_host_session_with_listing(
-            "0\t1\t/tmp\nproject\t0\t/tmp/p\n",
-            Some("/tmp/tmux,1,0"),
-        );
+        let extra = prepare_host_session_with_listing("0\nproject\n", Some("/tmp/tmux,1,0"));
         assert!(extra.lines().any(|line| line == "rename-window canopy"));
         assert!(!extra.contains("rename-session"));
     }
@@ -1532,40 +1521,37 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn prepare_host_session_requires_tmux() {
-        let recorded = prepare_host_session_with_listing("0\t1\t/tmp\n", None);
+        let recorded = prepare_host_session_with_listing("0\n", None);
         assert!(recorded.is_empty());
     }
 
     #[cfg(unix)]
-    #[test]
-    fn start_or_restore_repairs_a_live_layout_and_can_retry_after_failure() {
+    struct TestServer {
+        directory: PathBuf,
+        backend: SessionBackend,
+    }
+    #[cfg(unix)]
+    impl Drop for TestServer {
+        fn drop(&mut self) {
+            let _ = self.backend.command(["kill-server"]);
+            let _ = std::fs::remove_dir_all(&self.directory);
+        }
+    }
+
+    #[cfg(unix)]
+    fn test_server() -> (TestServer, PathBuf) {
         use std::{
             fs,
             os::unix::fs::PermissionsExt,
             time::{SystemTime, UNIX_EPOCH},
         };
-
-        if Command::new("tmux").arg("-V").output().is_err() {
-            return;
-        }
-        struct TestServer {
-            directory: PathBuf,
-            backend: SessionBackend,
-        }
-        impl Drop for TestServer {
-            fn drop(&mut self) {
-                let _ = self.backend.command(["kill-server"]);
-                let _ = fs::remove_dir_all(&self.directory);
-            }
-        }
-
         let directory = std::env::temp_dir().join(format!(
             "canopy-restore-{}",
             SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
         ));
         let project = directory.join("project");
-        let session_name = Session::name_for_path(&project);
         fs::create_dir_all(&project).unwrap();
+        let session_name = Session::name_for_path(&project);
         fs::write(directory.join("lazygit"), "#!/bin/sh\nexec sleep 120\n").unwrap();
         fs::set_permissions(directory.join("lazygit"), fs::Permissions::from_mode(0o755)).unwrap();
         let executable = directory.join("tmux-wrapper");
@@ -1598,6 +1584,67 @@ exec tmux -S "$root/socket" -f /dev/null "$@"
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
 
         let server = TestServer { directory, backend: SessionBackend::new(executable) };
+        (server, project)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_only_targets_the_original_owned_session() {
+        if Command::new("tmux").arg("-V").output().is_err() {
+            return;
+        }
+        let (server, a) = test_server();
+        let b = server.directory.join("other/project");
+        std::fs::create_dir_all(&b).unwrap();
+        let backend = &server.backend;
+        let create =
+            |path: &Path| backend.create(path, "exec sleep 120", "exec sleep 120").unwrap();
+        let first = create(&a);
+        let second = create(&b);
+        let projects = backend.list().unwrap();
+        assert_eq!(projects.len(), 2);
+        let original = projects.iter().find(|s| s.name == first.name).unwrap();
+        let other = projects.iter().find(|s| s.name == second.name).unwrap();
+        let panes = || {
+            backend.command(["list-panes", "-s", "-t", &original.id, "-F", "#{pane_pid}"]).unwrap()
+        };
+        let before = panes();
+        backend.stop(&other.name, &other.id).unwrap();
+        create(&b);
+        assert!(backend.stop(&other.name, &other.id).is_err());
+        assert_eq!(backend.list().unwrap().len(), 2);
+        assert_eq!(before, panes());
+
+        // An unrelated session with even the exact generated name is off limits.
+        backend.command(["kill-session", "-t", &other.name]).unwrap();
+        let foreign = backend
+            .command([
+                "new-session",
+                "-d",
+                "-P",
+                "-F",
+                "#{session_id}",
+                "-s",
+                &other.name,
+                "exec sleep 120",
+            ])
+            .unwrap();
+        assert_eq!(backend.list().unwrap().len(), 1);
+        assert!(backend.stop(&other.name, foreign.trim()).is_err());
+        assert!(backend.start_or_restore(&b, "true", "true").is_err());
+        backend.command(["has-session", "-t", foreign.trim()]).unwrap();
+        assert_eq!(before, panes());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn start_or_restore_repairs_a_live_layout_and_can_retry_after_failure() {
+        use std::fs;
+        if Command::new("tmux").arg("-V").output().is_err() {
+            return;
+        }
+        let (server, project) = test_server();
+        let session_name = Session::name_for_path(&project);
         let backend = &server.backend;
         assert!(backend.list().unwrap().is_empty());
         let prepare =
@@ -1712,7 +1759,7 @@ exec tmux -S "$root/socket" -f /dev/null "$@"
         fs::write(
             &executable,
             format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{log}'\nwindow=\nprev=\nfor arg in \"$@\"; do\n  if [ \"$prev\" = -n ]; then window=\"$arg\"; fi\n  prev=\"$arg\"\ndone\n{agent_body}case \"$1\" in new-session|new-window|select-window) ;; *) exit 1 ;; esac\n",
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{log}'\nwindow=\nprev=\nfor arg in \"$@\"; do\n  if [ \"$prev\" = -n ]; then window=\"$arg\"; fi\n  prev=\"$arg\"\ndone\n{agent_body}case \"$1\" in new-session) echo '$1' ;; set-option|new-window|select-window) ;; *) exit 1 ;; esac\n",
                 log = log.display(),
                 agent_body = agent_body,
             ),
@@ -1835,9 +1882,9 @@ esac
             let backend = SessionBackend::new_with_multiplexer(Multiplexer::Rex, executable);
             let created = backend.create(&project, "nvim", "codex").unwrap();
             assert!(created.errors.is_empty(), "{:?}", created.errors);
-            backend.switch_to(&created.name).unwrap();
-            backend.switch_to_window(&created.name, "window:2").unwrap();
-            backend.stop(&created.name).unwrap();
+            backend.switch_to(&created.name, "session:abc", None).unwrap();
+            backend.switch_to(&created.name, "session:abc", Some("window:2")).unwrap();
+            backend.stop(&created.name, "session:abc").unwrap();
             backend.prepare_host_session().unwrap();
             return;
         }
@@ -1858,7 +1905,7 @@ printf '%s\n' "$*" >> '{log}'
 case "$1 $2" in
 "session ls")
   if [ -f '{created_flag}' ]; then
-    printf '{{"sessions":[{{"session_id":"session:abc","label":"my-repo"}}]}}\n'
+    printf '{{"sessions":[{{"session_id":"session:abc","label":"{name}"}}]}}\n'
   else
     printf '{{"sessions":[]}}\n'
   fi
@@ -1877,6 +1924,7 @@ esac
 "#,
                 log = log.display(),
                 created_flag = created_flag.display(),
+                name = Session::name_for_path(&project),
             ),
         )
         .unwrap();
@@ -1901,9 +1949,8 @@ esac
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
-        assert!(
-            recorded.lines().any(|line| line.starts_with("session new my-repo --window editor"))
-        );
+        assert!(recorded.lines().any(|line| line.starts_with("session new canopy-my-repo-")
+            && line.contains(" --window editor")));
         assert!(recorded.lines().any(|line| line.starts_with("window new -s session:abc agent")));
         assert!(
             recorded.lines().any(|line| line.starts_with("window new -s session:abc terminal"))
@@ -1970,7 +2017,7 @@ esac
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
 
         let backend = SessionBackend::new_with_multiplexer(Multiplexer::Rex, &executable);
-        backend.stop("my-repo").unwrap();
+        backend.stop("my-repo", "session:abc").unwrap();
         assert_eq!(fs::read_to_string(&attempts).unwrap(), "2");
 
         // A kill that always fails must surface an error after every retry.
@@ -1998,7 +2045,7 @@ esac
         .unwrap();
         fs::set_permissions(&always, fs::Permissions::from_mode(0o755)).unwrap();
         let failing = SessionBackend::new_with_multiplexer(Multiplexer::Rex, &always);
-        assert!(matches!(failing.stop("my-repo"), Err(SessionError::Command(_))));
+        assert!(matches!(failing.stop("my-repo", "session:abc"), Err(SessionError::Command(_))));
         // Two attempts above plus three retries here.
         assert_eq!(fs::read_to_string(&attempts).unwrap(), "5");
         fs::remove_dir_all(temp).unwrap();
