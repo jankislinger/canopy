@@ -464,7 +464,7 @@ fn draw_fuzzy(f: &mut ratatui::Frame, s: &AppState) {
         })
         .collect::<Vec<_>>();
     let mut state = ratatui::widgets::ListState::default();
-    state.select((!items.is_empty()).then_some(selected.min(items.len() - 1)));
+    state.select((!items.is_empty()).then(|| selected.min(items.len() - 1)));
     f.render_stateful_widget(
         List::new(items)
             .highlight_symbol("› ")

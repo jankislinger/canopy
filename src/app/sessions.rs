@@ -3,7 +3,7 @@ use crate::action::{Action, AppEvent, TaskResult};
 use crate::backend::sessions::{
     CreatedSession, PreparedSession, RestoredSession, Session, SessionBackend,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use tokio::sync::mpsc::Sender;
 
@@ -17,6 +17,23 @@ pub struct Sessions {
     pub(super) refresh_generation: u64,
     pub(super) refresh_pending: bool,
     pub tmux_warning: bool,
+    // The front operation is in flight. All targets are captured at input time.
+    pub(super) pending: VecDeque<PendingOperation>,
+}
+
+pub(super) struct PendingOperation {
+    operation: Operation,
+    selection: u64,
+    status: String,
+}
+
+#[derive(Clone)]
+enum Operation {
+    PrepareHost,
+    HostWindow(PathBuf),
+    Switch { name: String, id: String, window: Option<String>, message: String },
+    Stop { name: String, id: String },
+    Start { path: PathBuf, editor: String, agent: String, switch: bool },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -41,14 +58,60 @@ impl SessionWork {
 }
 
 impl AppState {
-    fn refresh_sessions(&mut self) {
-        self.sessions.refresh_generation += 1;
-        self.sessions.refresh_pending = false;
-        match self.sessions.backend.list() {
-            Ok(sessions) if sessions != self.sessions.items => self.sessions.items = sessions,
-            Ok(_) => {}
-            Err(error) => self.status = error.to_string(),
+    fn queue_operation(&mut self, operation: Operation, tx: Sender<AppEvent>) {
+        match &operation {
+            Operation::Switch { name, .. } => self.status = format!("Switching to {name}"),
+            Operation::HostWindow(_) => self.status = "Opening terminal window".into(),
+            _ => {}
         }
+        self.sessions.pending.push_back(PendingOperation {
+            operation,
+            selection: self.selection_generation,
+            status: self.status.clone(),
+        });
+        if self.sessions.pending.len() == 1 {
+            self.sessions.run_next(tx);
+        }
+    }
+
+    pub(super) fn prepare_host(&mut self, tx: Sender<AppEvent>) {
+        if self.sessions.tmux_warning {
+            self.sessions.request_refresh(tx);
+        } else {
+            self.queue_operation(Operation::PrepareHost, tx);
+        }
+    }
+
+    pub(super) fn finish_session_operation(
+        &mut self,
+        generation: u64,
+        result: Result<Option<String>, String>,
+        sessions: Option<Vec<Session>>,
+        tx: Sender<AppEvent>,
+    ) {
+        if generation != self.sessions.refresh_generation {
+            return;
+        }
+        let Some(pending) = self.sessions.pending.pop_front() else { return };
+        if let Operation::Start { path, .. } = &pending.operation {
+            self.sessions.work.remove(path);
+        }
+        if let Some(items) = sessions {
+            self.sessions.items = items;
+        }
+        // A newer command, prompt or selection owns the status line.
+        if self.sessions.pending.is_empty() && self.status == pending.status {
+            if pending.selection == self.selection_generation
+                || matches!(pending.operation, Operation::PrepareHost)
+            {
+                if let Some(message) = result.unwrap_or_else(Some) {
+                    self.status = message;
+                }
+            } else {
+                self.status.clear();
+            }
+        }
+        self.sessions.run_next(tx);
     }
 
     fn selected_session_name(&self) -> Option<String> {
@@ -79,7 +142,7 @@ impl AppState {
         }
     }
 
-    pub(super) fn activate_window(&mut self, index: usize) {
+    pub(super) fn activate_window(&mut self, index: usize, tx: Sender<AppEvent>) {
         let Some(session) = self.selected_session() else {
             self.status = "No running session for this project".into();
             return;
@@ -88,25 +151,23 @@ impl AppState {
             self.status = format!("No window {index} in {}", session.name);
             return;
         };
-        self.status =
-            match self.sessions.backend.switch_to(&session.name, &session.id, Some(&window.id)) {
-                Ok(()) => format!("Switched to {}:{index} ({})", session.name, window.name),
-                Err(error) => error.to_string(),
-            };
-        self.refresh_sessions();
+        self.queue_operation(
+            Operation::Switch {
+                name: session.name.clone(),
+                id: session.id.clone(),
+                window: Some(window.id.clone()),
+                message: format!("Switched to {}:{index} ({})", session.name, window.name),
+            },
+            tx,
+        );
     }
 
-    pub(super) fn open_host_window(&mut self) {
+    pub(super) fn open_host_window(&mut self, tx: Sender<AppEvent>) {
         let Some(project) = self.tree.selected_project() else {
             self.status = "Select a project to open a terminal window".into();
             return;
         };
-        let path = project.path.clone();
-        let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
-        self.status = match self.sessions.backend.open_host_window(&path) {
-            Ok(()) => format!("Opened {name} in Canopy's session"),
-            Err(error) => error.to_string(),
-        };
+        self.queue_operation(Operation::HostWindow(project.path.clone()), tx);
     }
 
     /// Opens a project or starts or restores its session in the background.
@@ -119,11 +180,15 @@ impl AppState {
         }
         let running = self.sessions.items.iter().find(|session| session.name == name);
         if switch && let Some(session) = running {
-            self.status = match self.sessions.backend.switch_to(&name, &session.id, None) {
-                Ok(()) => format!("Switched to {name}"),
-                Err(error) => error.to_string(),
-            };
-            self.refresh_sessions();
+            self.queue_operation(
+                Operation::Switch {
+                    message: format!("Switched to {name}"),
+                    name,
+                    id: session.id.clone(),
+                    window: None,
+                },
+                tx,
+            );
             return;
         }
         let running = running.is_some();
@@ -138,73 +203,9 @@ impl AppState {
         self.status =
             if running { format!("Restoring {name}") } else { format!("Starting {name}") };
         let path = self.tree.selected.clone();
-        let project_path = path.clone();
-        let backend = self.sessions.backend.clone();
         let editor = self.settings.editor_for(&path).to_owned();
         let agent = self.settings.agent_for(&path).to_owned();
-        tokio::spawn(async move {
-            let result = tokio::task::spawn_blocking(move || {
-                if switch {
-                    backend.create(&project_path, &editor, &agent).map(PreparedSession::Created)
-                } else {
-                    backend.start_or_restore(&project_path, &editor, &agent)
-                }
-            })
-            .await
-            .map_err(|error| error.to_string())
-            .and_then(|result| result.map_err(|error| error.to_string()));
-            let result = match result {
-                Ok(PreparedSession::Restored(result)) => {
-                    TaskResult::SessionRestored { path, result }
-                }
-                Ok(PreparedSession::Created(created)) => {
-                    TaskResult::SessionStartFinished { path, result: Ok(created) }
-                }
-                Err(error) => TaskResult::SessionStartFinished { path, result: Err(error) },
-            };
-            let _ = tx.send(AppEvent::Background(result)).await;
-        });
-    }
-
-    pub(super) fn finish_session_start(
-        &mut self,
-        path: PathBuf,
-        result: Result<CreatedSession, String>,
-    ) {
-        let switch = self.sessions.work.remove(&path) == Some(SessionWork::Open);
-        let created = match result {
-            Ok(created) => created,
-            Err(error) => {
-                self.status = error;
-                return;
-            }
-        };
-        self.refresh_sessions();
-        let session = self.sessions.items.iter().find(|session| session.name == created.name);
-        let session_exists = session.is_some();
-        let switched = if switch && let Some(session) = session {
-            let switched = self.sessions.backend.switch_to(&created.name, &session.id, None);
-            self.refresh_sessions();
-            Some(switched)
-        } else {
-            None
-        };
-        self.status = if !created.errors.is_empty() {
-            let mut status = created.errors.join("; ");
-            if let Some(Err(error)) = &switched {
-                status.push_str("; ");
-                status.push_str(&error.to_string());
-            }
-            status
-        } else if let Some(Err(error)) = &switched {
-            error.to_string()
-        } else if switched.is_some() {
-            format!("Switched to {}", created.name)
-        } else if session_exists {
-            format!("Started {}", created.name)
-        } else {
-            format!("{} failed to open a session", created.name)
-        };
+        self.queue_operation(Operation::Start { path, editor, agent, switch }, tx);
     }
 
     pub(super) fn request_stop_session(&mut self) {
@@ -221,13 +222,14 @@ impl AppState {
         }
     }
 
-    pub(super) fn handle_confirmation_action(&mut self, action: Action) {
+    pub(super) fn handle_confirmation_action(&mut self, action: Action, tx: Sender<AppEvent>) {
         match action {
             Action::Confirm => {
                 if let Some(Confirmation::StopSession { name, id, .. }) =
                     self.sessions.confirmation.take()
                 {
-                    self.stop_session(&name, &id);
+                    self.status = format!("Stopping {name}");
+                    self.queue_operation(Operation::Stop { name, id }, tx);
                 }
             }
             Action::Cancel | Action::Quit => {
@@ -237,15 +239,79 @@ impl AppState {
             _ => {}
         }
     }
+}
 
-    fn stop_session(&mut self, name: &str, id: &str) {
-        match self.sessions.backend.stop(name, id) {
-            Ok(()) => {
-                self.refresh_sessions();
-                self.status = format!("Stopped {name}");
+impl Operation {
+    fn execute(self, backend: &SessionBackend) -> Result<Option<String>, String> {
+        match self {
+            Self::PrepareHost => backend.prepare_host_session().map(|()| None),
+            Self::HostWindow(path) => {
+                let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
+                backend
+                    .open_host_window(&path)
+                    .map(|()| Some(format!("Opened {name} in Canopy's session")))
             }
-            Err(error) => self.status = error.to_string(),
+            Self::Switch { name, id, window, message } => {
+                backend.switch_to(&name, &id, window.as_deref()).map(|()| Some(message))
+            }
+            Self::Stop { name, id } => {
+                backend.stop(&name, &id).map(|()| Some(format!("Stopped {name}")))
+            }
+            Self::Start { path, editor, agent, switch } => {
+                let prepared = if switch {
+                    backend.create(&path, &editor, &agent).map(PreparedSession::Created)
+                } else {
+                    backend.start_or_restore(&path, &editor, &agent)
+                }
+                .map_err(|error| error.to_string())?;
+                return match prepared {
+                    PreparedSession::Created(created) => {
+                        finish_created(backend, created, switch).map(Some)
+                    }
+                    PreparedSession::Restored(result) => Ok(Some(restore_status(result))),
+                };
+            }
         }
+        .map_err(|error| error.to_string())
+    }
+}
+
+/// Resolve the newly created session before switching, even after partial window failures.
+pub(super) fn finish_created(
+    backend: &SessionBackend,
+    created: CreatedSession,
+    switch: bool,
+) -> Result<String, String> {
+    let CreatedSession { name, mut errors } = created;
+    let result = backend.list().map_err(|error| error.to_string()).and_then(|sessions| {
+        let session = sessions
+            .iter()
+            .find(|session| session.name == name)
+            .ok_or_else(|| format!("{name} failed to open a session"))?;
+        if switch {
+            backend.switch_to(&name, &session.id, None).map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    });
+    if let Err(error) = result {
+        errors.push(error);
+    }
+    if !errors.is_empty() {
+        Err(errors.join("; "))
+    } else if switch {
+        Ok(format!("Switched to {name}"))
+    } else {
+        Ok(format!("Started {name}"))
+    }
+}
+
+fn restore_status(result: RestoredSession) -> String {
+    if !result.errors.is_empty() {
+        format!("Restore incomplete for {}. {}", result.name, result.errors.join(". "))
+    } else if result.changed {
+        format!("Restored windows for {}", result.name)
+    } else {
+        format!("{} already has the default window layout", result.name)
     }
 }
 
@@ -259,15 +325,40 @@ impl Sessions {
         }
     }
 
-    pub(super) fn prepare_host(&self) -> Result<(), crate::backend::sessions::SessionError> {
-        if self.tmux_warning {
-            return Ok(());
-        }
-        self.backend.prepare_host_session()
+    /// Serialize mutations and their refreshes. An older poll may still be in flight.
+    fn run_next(&mut self, tx: Sender<AppEvent>) {
+        let Some(pending) = self.pending.front() else { return };
+        let operation = pending.operation.clone();
+        self.refresh_generation += 1;
+        self.refresh_pending = false;
+        let generation = self.refresh_generation;
+        let backend = self.backend.clone();
+        tokio::spawn(async move {
+            let (result, sessions) = tokio::task::spawn_blocking(move || {
+                let refresh = !matches!(operation, Operation::HostWindow(_));
+                let result = operation.execute(&backend);
+                if !refresh {
+                    return (result, None);
+                }
+                match backend.list() {
+                    Ok(items) => (result, Some(items)),
+                    Err(error) => (result.and(Err(error.to_string())), None),
+                }
+            })
+            .await
+            .unwrap_or_else(|error| (Err(error.to_string()), None));
+            let _ = tx
+                .send(AppEvent::Background(TaskResult::SessionOperationFinished {
+                    generation,
+                    result,
+                    sessions,
+                }))
+                .await;
+        });
     }
 
     pub(super) fn finish_refresh(&mut self, generation: u64, result: Result<Vec<Session>, String>) {
-        if generation == self.refresh_generation {
+        if generation == self.refresh_generation && self.pending.is_empty() {
             self.refresh_pending = false;
             if let Ok(sessions) = result
                 && sessions != self.items
@@ -277,31 +368,9 @@ impl Sessions {
         }
     }
 
-    pub(super) fn restart_refresh(&mut self, tx: Sender<AppEvent>) {
-        self.refresh_pending = false;
-        self.request_refresh(tx);
-    }
-
-    pub(super) fn finish_restore(
-        &mut self,
-        path: PathBuf,
-        result: RestoredSession,
-        tx: Sender<AppEvent>,
-    ) -> String {
-        self.work.remove(&path);
-        self.restart_refresh(tx);
-        if !result.errors.is_empty() {
-            format!("Restore incomplete for {}. {}", result.name, result.errors.join(". "))
-        } else if result.changed {
-            format!("Restored windows for {}", result.name)
-        } else {
-            format!("{} already has the default window layout", result.name)
-        }
-    }
-
     /// Refreshes multiplexer sessions without blocking the application event loop.
     pub(super) fn request_refresh(&mut self, tx: Sender<AppEvent>) {
-        if self.refresh_pending {
+        if self.refresh_pending || !self.pending.is_empty() {
             return;
         }
         self.refresh_generation += 1;
