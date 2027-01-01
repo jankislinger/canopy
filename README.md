@@ -197,6 +197,6 @@ This builds all targets, runs file hygiene checks, checks formatting and compila
 
 ### Terminal integration test
 
-On Unix, run `just integration` with Git, Cargo, uv, Just and tmux on your path. CI runs this separately from the regular test suite. The test starts the built Canopy binary inside a private tmux server and drives it with `tmux send-keys`. It checks project discovery, search, configuration, commands, session switching, window restoration and shutdown.
+On Unix, run `cargo test --test tmux -- --ignored` with Git, Cargo, uv and tmux on your path. If Just is installed, `just integration` runs the same test. CI runs this separately from the regular test suite. The test starts the built Canopy binary inside a private tmux server and drives it with `tmux send-keys`. It checks project discovery, search, configuration, commands, session switching, window restoration and shutdown.
 
-The test creates temporary Git repositories and a temporary home. It uses local stand-ins for the editor, agent and lazygit, disables update requests, and removes its server and fixtures on exit.
+The test creates temporary Git repositories and a temporary home. It runs the recipe checks with Just when available and a local stand-in otherwise. It substitutes local commands for the editor, agent and lazygit, disables update requests, and removes its server and fixtures on exit.

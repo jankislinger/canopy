@@ -1,4 +1,4 @@
-//! End-to-end test of the built binary. Run with `just integration`.
+//! End-to-end test of the built binary. Run with `cargo test --test tmux -- --ignored`.
 #![cfg(unix)]
 
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
@@ -148,10 +148,34 @@ slow:
         // A symlink named lazygit can change how a multicall cat binary dispatches.
         let bin = self.target.join("bin");
         fs::create_dir_all(&bin).unwrap();
-        for (name, body) in [("lazygit", "exec cat"), ("curl", "exit 1")] {
+        let script = |name: &str, body: &str| {
             let path = bin.join(name);
             fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
             fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        script("lazygit", "exec cat");
+        script("curl", "exit 1");
+        // Exercise the same keys and argument handling without requiring Just in CI.
+        if Command::new("just").arg("--version").output().is_err() {
+            script(
+                "just",
+                r#"
+[ -f justfile ] || exit 1
+case "$1" in
+    --list) printf 'greet who\nlint\nslow\ntest\n' ;;
+    test) echo TEST-PASSED ;;
+    lint) echo LINT-PASSED ;;
+    --justfile)
+        [ "$2" = "$PWD/justfile" ] || exit 1
+        case "$3" in
+            greet) [ "$#" = 4 ] && echo "Welcome $4" ;;
+            slow) echo WAITING-FOR-CANCEL; exec sleep 60 ;;
+            *) exit 1 ;;
+        esac ;;
+    *) exit 1 ;;
+esac
+"#,
+            );
         }
         let mut paths = vec![bin];
         paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
@@ -380,7 +404,7 @@ fn sessions(app: &Fixture) {
 }
 
 #[test]
-#[ignore = "requires tmux, git, cargo, uv and just"]
+#[ignore = "requires tmux, git, cargo and uv"]
 fn project_workflows() {
     let app = Fixture::new();
     app.projects();
