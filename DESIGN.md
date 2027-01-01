@@ -107,8 +107,12 @@ src/
 ├── ui.rs
 └── backend/
     ├── mod.rs
-    ├── projects.rs
-    └── sessions.rs
+    ├── api.rs
+    └── sessions/
+        ├── mod.rs
+        ├── process.rs
+        ├── rex.rs
+        └── tmux.rs
 ```
 
 Responsibilities:
@@ -119,8 +123,10 @@ Responsibilities:
 - `action.rs`: application actions and key bindings;
 - `event.rs`: terminal input and event delivery;
 - `ui.rs`: Ratatui rendering only;
-- `backend/projects.rs`: project discovery and project metadata;
-- `backend/sessions.rs`: tmux session commands and status queries.
+- `backend/api.rs` discovers projects and reads their metadata.
+- `backend/sessions/mod.rs` defines the session API and shared types.
+- `backend/sessions/process.rs` runs commands and enforces timeouts for both multiplexers.
+- `backend/sessions/tmux.rs` and `backend/sessions/rex.rs` handle their respective protocols. Each has a corresponding test module under its own directory.
 
 The UI should not execute tmux commands directly. The session backend should expose typed operations and return useful errors for display in the status area.
 
