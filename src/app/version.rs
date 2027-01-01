@@ -1,5 +1,5 @@
 use super::AppState;
-use crate::action::{Action, CommandTask};
+use crate::action::{AppEvent, CommandTask, TaskResult};
 use crate::backend::update::{self, BuildInfo, UpdateInfo};
 use std::path::Path;
 use tokio::sync::mpsc::Sender;
@@ -13,7 +13,7 @@ pub struct Version {
 }
 
 impl Version {
-    pub(super) fn request_update(&self, home: &Path, tx: Sender<Action>) {
+    pub(super) fn request_update(&self, home: &Path, tx: Sender<AppEvent>) {
         if self.build.sha.is_empty() {
             return;
         }
@@ -23,7 +23,7 @@ impl Version {
             let update = tokio::task::spawn_blocking(move || update::check(&home, &build))
                 .await
                 .unwrap_or_default();
-            let _ = tx.send(Action::UpdateChecked { update }).await;
+            let _ = tx.send(AppEvent::Background(TaskResult::UpdateChecked { update })).await;
         });
     }
 
@@ -40,7 +40,7 @@ impl Version {
 impl AppState {
     /// Reinstalls the latest master. Dev builds only show the hint, since installing would
     /// replace the central binary.
-    pub(super) fn upgrade(&mut self, tx: Sender<Action>) {
+    pub(super) fn upgrade(&mut self, tx: Sender<AppEvent>) {
         if self.version.update.is_none() || self.version.build.dev {
             return;
         }

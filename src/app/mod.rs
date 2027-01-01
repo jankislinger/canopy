@@ -1,4 +1,4 @@
-use crate::action::Action;
+use crate::action::AppEvent;
 #[cfg(test)]
 use crate::backend::Repository;
 #[cfg(test)]
@@ -109,7 +109,7 @@ impl AppState {
         self.git.preview(self.tree.selected_project());
     }
 
-    fn refresh_selection(&mut self, tx: Sender<Action>) {
+    fn refresh_selection(&mut self, tx: Sender<AppEvent>) {
         self.preview_selection();
         let Some(project) = self.tree.selected_project() else {
             return;

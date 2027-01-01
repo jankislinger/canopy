@@ -19,7 +19,6 @@ impl CommandTask {
 
 #[derive(Debug)]
 pub enum Action {
-    Key(crossterm::event::KeyEvent),
     JustPrompt,
     Search,
     ActiveSessions,
@@ -38,10 +37,26 @@ pub enum Action {
     Stop,
     Confirm,
     Cancel,
-    Resize,
     Test,
     Lint,
     Upgrade,
+}
+
+/// Messages share one queue so input and completed work retain their order.
+#[derive(Debug)]
+pub enum AppEvent {
+    Input(TerminalInput),
+    Background(TaskResult),
+}
+
+#[derive(Debug)]
+pub enum TerminalInput {
+    Key(crossterm::event::KeyEvent),
+    Resize,
+}
+
+#[derive(Debug)]
+pub enum TaskResult {
     UpdateChecked {
         update: Option<crate::backend::update::UpdateInfo>,
     },

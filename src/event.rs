@@ -1,28 +1,28 @@
-use crate::action::Action;
+use crate::action::{AppEvent, TerminalInput};
 use crossterm::event::{self, Event, KeyEventKind};
 use tokio::sync::mpsc::Sender;
 
-/// Reads terminal key events and sends recognized actions to the application.
-pub fn listen(action_tx: Sender<Action>) -> color_eyre::Result<()> {
-    forward_input(action_tx, || {
+/// Reads terminal key events and forwards key presses and resizes to the application.
+pub fn listen(tx: Sender<AppEvent>) -> color_eyre::Result<()> {
+    forward_input(tx, || {
         if !event::poll(std::time::Duration::from_millis(100))? {
             return Ok(None);
         }
         Ok(match event::read()? {
-            Event::Key(key) if key.kind != KeyEventKind::Release => Some(Action::Key(key)),
-            Event::Resize(_, _) => Some(Action::Resize),
+            Event::Key(key) if key.kind != KeyEventKind::Release => Some(TerminalInput::Key(key)),
+            Event::Resize(_, _) => Some(TerminalInput::Resize),
             _ => None,
         })
     })
 }
 
 fn forward_input(
-    tx: Sender<Action>,
-    mut read: impl FnMut() -> std::io::Result<Option<Action>>,
+    tx: Sender<AppEvent>,
+    mut read: impl FnMut() -> std::io::Result<Option<TerminalInput>>,
 ) -> color_eyre::Result<()> {
     while !tx.is_closed() {
-        if let Some(action) = read()?
-            && tx.blocking_send(action).is_err()
+        if let Some(input) = read()?
+            && tx.blocking_send(AppEvent::Input(input)).is_err()
         {
             break;
         }
@@ -33,6 +33,7 @@ fn forward_input(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use std::time::Duration;
     use tokio::sync::mpsc;
 
@@ -48,11 +49,11 @@ mod tests {
                 if count == 10 {
                     full.take().unwrap().send(()).unwrap();
                 }
-                Ok(Some(Action::Quit))
+                Ok(Some(TerminalInput::Key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE))))
             })
         });
         tokio::time::timeout(Duration::from_secs(2), async {
-            assert!(matches!(rx.recv().await, Some(Action::Quit)));
+            assert!(matches!(rx.recv().await, Some(AppEvent::Input(TerminalInput::Key(key))) if key.code == KeyCode::Char('q')));
             ready.await.unwrap();
             assert_eq!(rx.capacity(), 0);
             drop(rx);

@@ -1,6 +1,6 @@
 use super::commands::{CommandPopup, send_command_output};
 use super::{AppState, Confirmation, RecipePrompt, SessionWork};
-use crate::action::{Action, CommandTask};
+use crate::action::{Action, AppEvent, CommandTask, TaskResult, TerminalInput};
 use crate::backend::runner::CommandCancellation;
 use crate::backend::sessions::{Session, SessionBackend};
 use crate::backend::update::UpdateInfo;
@@ -93,8 +93,8 @@ async fn active_sessions_popup_lists_running_projects_and_selects_one() {
     assert!(state.tree.show_hidden);
 }
 
-#[test]
-fn window_shortcut_preserves_tmux_indices_and_cancels_on_navigation() {
+#[tokio::test]
+async fn window_shortcut_preserves_tmux_indices_and_cancels_on_navigation() {
     let (home, repositories, _, _) = tree();
     let mut state = AppState::with_repositories(
         home,
@@ -118,32 +118,36 @@ fn window_shortcut_preserves_tmux_indices_and_cancels_on_navigation() {
             working_directory: state.tree.selected.clone(),
         }],
     });
-    assert!(state.handle_window_shortcut(Action::OpenWindowPrefix).is_none());
+    let (tx, _rx) = tokio::sync::mpsc::channel(8);
+    let press = |state: &mut AppState, code| {
+        let event = AppEvent::Input(TerminalInput::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+        assert!(state.dispatch(event, false, tx.clone()).is_continue());
+    };
+    press(&mut state, KeyCode::Char('o'));
     assert!(state.sessions.open_window_pending);
-    // Background updates must not consume the prefix.
-    assert!(matches!(
-        state.handle_window_shortcut(Action::SessionsLoaded {
-            generation: 0,
-            result: Ok(Vec::new()),
-        }),
-        Some(Action::SessionsLoaded { .. })
-    ));
+    let result = TaskResult::JustRecipesLoaded {
+        generation: state.selection_generation,
+        path: state.tree.selected.clone(),
+        result: Ok(Some("test".into())),
+    };
+    assert!(state.dispatch(AppEvent::Background(result), false, tx.clone()).is_continue());
+    assert_eq!(state.recipes.listing, Some(Ok("test".into())));
+    assert!(
+        state.dispatch(AppEvent::Input(TerminalInput::Resize), false, tx.clone()).is_continue()
+    );
     assert!(state.sessions.open_window_pending);
-    assert!(matches!(state.handle_window_shortcut(Action::Resize), Some(Action::Resize)));
-    assert!(state.sessions.open_window_pending);
-    state.handle_window_shortcut(Action::WindowDigit(1));
+    press(&mut state, KeyCode::Char('1'));
     assert!(!state.sessions.open_window_pending);
     assert!(state.status.starts_with("No window 1"));
-    state.handle_window_shortcut(Action::OpenWindowPrefix);
-    assert!(matches!(state.handle_window_shortcut(Action::Down), Some(Action::Down)));
+    press(&mut state, KeyCode::Char('o'));
+    press(&mut state, KeyCode::Esc);
     assert!(!state.sessions.open_window_pending);
     assert!(state.status.is_empty());
-    state.handle_window_shortcut(Action::OpenWindowPrefix);
-    assert!(matches!(state.handle_window_shortcut(Action::Cancel), Some(Action::Cancel)));
+    press(&mut state, KeyCode::Char('o'));
+    press(&mut state, KeyCode::Down);
     assert!(!state.sessions.open_window_pending);
     state.sessions.items.clear();
-    state.handle_window_shortcut(Action::OpenWindowPrefix);
-    assert!(!state.sessions.open_window_pending);
+    press(&mut state, KeyCode::Char('o'));
     assert!(state.status.starts_with("No running session"));
 }
 
@@ -162,24 +166,20 @@ fn just_listing_rejects_stale_results_and_clears_when_justfile_is_missing() {
     let (tx, _rx) = tokio::sync::mpsc::channel(8);
     for (generation, path) in [(4, state.tree.selected.clone()), (5, state.tree.home.join("other"))]
     {
-        state
-            .handle_background_action(
-                Action::JustRecipesLoaded { generation, path, result: Ok(Some("stale".into())) },
-                tx.clone(),
-            )
-            .unwrap();
+        state.handle_task_result(
+            TaskResult::JustRecipesLoaded { generation, path, result: Ok(Some("stale".into())) },
+            tx.clone(),
+        );
         assert_eq!(state.recipes.listing, Some(Ok("current".into())));
     }
-    state
-        .handle_background_action(
-            Action::JustRecipesLoaded {
-                generation: 5,
-                path: state.tree.selected.clone(),
-                result: Ok(None),
-            },
-            tx,
-        )
-        .unwrap();
+    state.handle_task_result(
+        TaskResult::JustRecipesLoaded {
+            generation: 5,
+            path: state.tree.selected.clone(),
+            result: Ok(None),
+        },
+        tx,
+    );
     assert!(state.recipes.listing.is_none());
 }
 
@@ -408,30 +408,24 @@ async fn initial_scan_opens_configured_tree_and_recovers_from_failure() {
     state.tree.scan_pending = true;
     state.tree.scan_generation = 1;
     let (tx, _rx) = tokio::sync::mpsc::channel(8);
-    state
-        .handle_background_action(
-            Action::ProjectsLoaded { generation: 0, result: Ok(Vec::new()) },
-            tx.clone(),
-        )
-        .unwrap();
+    state.handle_task_result(
+        TaskResult::ProjectsLoaded { generation: 0, result: Ok(Vec::new()) },
+        tx.clone(),
+    );
     assert!(state.tree.initializing);
-    state
-        .handle_background_action(
-            Action::ProjectsLoaded { generation: 1, result: Ok(repositories) },
-            tx.clone(),
-        )
-        .unwrap();
+    state.handle_task_result(
+        TaskResult::ProjectsLoaded { generation: 1, result: Ok(repositories) },
+        tx.clone(),
+    );
     assert!(!state.tree.initializing);
     assert!(!state.tree.scan_pending);
     assert_eq!(state.tree.expanded, state.tree.initially_expanded_directories(&state.settings));
     assert!(!state.tree.repositories.is_empty());
     state.tree.initializing = true;
-    state
-        .handle_background_action(
-            Action::ProjectsLoaded { generation: 1, result: Err("unavailable".into()) },
-            tx,
-        )
-        .unwrap();
+    state.handle_task_result(
+        TaskResult::ProjectsLoaded { generation: 1, result: Err("unavailable".into()) },
+        tx,
+    );
     assert!(!state.tree.initializing);
     assert!(state.status.contains("unavailable"));
 }
@@ -447,22 +441,22 @@ async fn successful_upgrade_asks_for_restart_and_hides_the_upgrade() {
     );
     let (tx, _rx) = tokio::sync::mpsc::channel(8);
     let update = || Some(UpdateInfo { latest: "abcdef1".into(), ahead_by: 1 });
-    let finished = |generation, success| Action::CommandFinished {
+    let finished = |generation, success| TaskResult::CommandFinished {
         generation,
         command: CommandTask::Upgrade,
         output: "Installed\n".into(),
         success,
     };
-    state.handle_background_action(Action::UpdateChecked { update: update() }, tx.clone()).unwrap();
+    state.handle_task_result(TaskResult::UpdateChecked { update: update() }, tx.clone());
     state.commands.generation = 1;
-    state.handle_background_action(finished(1, false), tx.clone()).unwrap();
+    state.handle_task_result(finished(1, false), tx.clone());
     assert!(state.version.update.is_some() && !state.version.upgraded);
-    state.handle_background_action(finished(0, true), tx.clone()).unwrap();
+    state.handle_task_result(finished(0, true), tx.clone());
     assert!(state.version.update.is_some() && !state.version.upgraded);
-    state.handle_background_action(finished(1, true), tx.clone()).unwrap();
+    state.handle_task_result(finished(1, true), tx.clone());
     assert!(state.version.update.is_none() && state.version.upgraded);
     assert!(state.commands.popup.as_ref().unwrap().output.contains("start it again"));
-    state.handle_background_action(Action::UpdateChecked { update: update() }, tx).unwrap();
+    state.handle_task_result(TaskResult::UpdateChecked { update: update() }, tx);
     assert!(state.version.update.is_none());
 }
 
@@ -505,9 +499,8 @@ fn confirmation_blocks_navigation_and_stops_the_original_session() {
     fs::write(temp.join("tmux.list"), format!("$1\t{name}\t{name}\t0\t/tmp\n")).unwrap();
     state.request_stop_session();
     let original = state.tree.selected.clone();
-    let (tx, _rx) = tokio::sync::mpsc::channel(8);
-    state.handle_confirmation_action(Action::Down, tx.clone());
-    state.handle_confirmation_action(Action::Start, tx.clone());
+    state.handle_confirmation_action(Action::Down);
+    state.handle_confirmation_action(Action::Start);
     assert_eq!(state.tree.selected, original);
     assert_eq!(
         state.sessions.confirmation,
@@ -519,7 +512,7 @@ fn confirmation_blocks_navigation_and_stops_the_original_session() {
     );
     // A background refresh may change selection even while the prompt is open.
     state.tree.selected = project;
-    state.handle_confirmation_action(Action::Confirm, tx);
+    state.handle_confirmation_action(Action::Confirm);
     assert_eq!(fs::read_to_string(temp.join("tmux.stopped")).unwrap(), "$1");
     assert!(state.sessions.confirmation.is_none());
     fs::remove_dir_all(temp).unwrap();
@@ -528,7 +521,7 @@ fn confirmation_blocks_navigation_and_stops_the_original_session() {
 #[test]
 fn cancelled_output_delivery_does_not_block_on_a_full_action_channel() {
     let (tx, _rx) = tokio::sync::mpsc::channel(1);
-    tx.try_send(Action::Resize).unwrap();
+    tx.try_send(AppEvent::Input(TerminalInput::Resize)).unwrap();
     let cancellation = CommandCancellation::new();
     let flag = cancellation.flag();
     let (done_tx, done_rx) = std::sync::mpsc::channel();
@@ -562,17 +555,15 @@ fn closing_popup_cancels_the_command_and_rejects_late_output() {
     state.commands.close();
     assert!(flag.load(Ordering::Relaxed));
     let (tx, _rx) = tokio::sync::mpsc::channel(8);
-    state
-        .handle_background_action(
-            Action::CommandFinished {
-                generation: 0,
-                command: CommandTask::Project(crate::backend::commands::CommandKind::Test),
-                output: "late".into(),
-                success: true,
-            },
-            tx,
-        )
-        .unwrap();
+    state.handle_task_result(
+        TaskResult::CommandFinished {
+            generation: 0,
+            command: CommandTask::Project(crate::backend::commands::CommandKind::Test),
+            output: "late".into(),
+            success: true,
+        },
+        tx,
+    );
     assert!(state.commands.popup.is_none());
 }
 
@@ -674,18 +665,16 @@ fn finished_start_reports_window_failures_and_then_counts_as_started() {
     });
     state.sessions.work.insert(repository.clone(), SessionWork::Open);
     let (tx, _rx) = tokio::sync::mpsc::channel(1);
-    state
-        .handle_background_action(
-            Action::SessionStartFinished {
-                path: repository.clone(),
-                result: Ok(CreatedSession {
-                    name,
-                    errors: vec!["my-repo failed to open window agent: timed out".into()],
-                }),
-            },
-            tx,
-        )
-        .unwrap();
+    state.handle_task_result(
+        TaskResult::SessionStartFinished {
+            path: repository.clone(),
+            result: Ok(CreatedSession {
+                name,
+                errors: vec!["my-repo failed to open window agent: timed out".into()],
+            }),
+        },
+        tx,
+    );
     assert!(!state.sessions.work.contains_key(&repository));
     assert!(state.status.contains("my-repo failed to open window agent: timed out"));
     assert!(
@@ -744,7 +733,7 @@ async fn opening_a_project_stays_starting_until_every_window_is_attempted() {
     assert_eq!(state.status, status);
     assert_eq!(state.sessions.work.len(), 1);
     let action = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await.unwrap().unwrap();
-    state.handle_background_action(action, tx).unwrap();
+    assert!(state.dispatch(action, false, tx).is_continue());
     assert!(!state.sessions.work.contains_key(&project));
     let project_name = project.file_name().unwrap().to_string_lossy();
     assert!(state.status.contains(&format!("{project_name} failed to open window agent")));
@@ -775,21 +764,19 @@ fn stale_git_results_do_not_clear_loading_for_a_new_selection() {
     let generation = state.selection_generation;
     state.preview_selection();
     let (tx, _rx) = tokio::sync::mpsc::channel(1);
-    let response = |generation, path| Action::GitStatusLoaded {
+    let response = |generation, path| TaskResult::GitStatusLoaded {
         generation,
         path,
         result: Err("unavailable".into()),
     };
-    state.handle_background_action(response(generation, project.clone()), tx.clone()).unwrap();
+    state.handle_task_result(response(generation, project.clone()), tx.clone());
     assert!(state.git.loading);
-    state
-        .handle_background_action(
-            response(state.selection_generation, state.tree.home.clone()),
-            tx.clone(),
-        )
-        .unwrap();
+    state.handle_task_result(
+        response(state.selection_generation, state.tree.home.clone()),
+        tx.clone(),
+    );
     assert!(state.git.loading);
-    state.handle_background_action(response(state.selection_generation, project), tx).unwrap();
+    state.handle_task_result(response(state.selection_generation, project), tx);
     assert!(!state.git.loading);
 }
 

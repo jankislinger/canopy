@@ -1,5 +1,5 @@
 use super::AppState;
-use crate::action::{Action, CommandTask};
+use crate::action::{AppEvent, CommandTask, TaskResult};
 use crate::backend::commands::CommandKind;
 use crate::backend::runner;
 use crate::backend::runner::CommandCancellation;
@@ -53,7 +53,7 @@ impl Commands {
 }
 
 impl AppState {
-    pub(super) fn run_command(&mut self, command: CommandKind, tx: Sender<Action>) {
+    pub(super) fn run_command(&mut self, command: CommandKind, tx: Sender<AppEvent>) {
         let Some(project) = self.tree.selected_project() else {
             return;
         };
@@ -104,7 +104,7 @@ impl Commands {
         path: PathBuf,
         command: CommandTask,
         commands: Vec<Vec<String>>,
-        tx: Sender<Action>,
+        tx: Sender<AppEvent>,
     ) {
         self.generation += 1;
         let generation = self.generation;
@@ -126,12 +126,12 @@ impl Commands {
             .await
             .unwrap_or_else(|error| (format!("Command task failed: {error}"), false));
             let _ = tx
-                .send(Action::CommandFinished {
+                .send(AppEvent::Background(TaskResult::CommandFinished {
                     generation,
                     command,
                     output: result.0,
                     success: result.1,
-                })
+                }))
                 .await;
         });
     }
@@ -141,7 +141,7 @@ fn execute_commands_streaming(
     path: &Path,
     commands: &[Vec<String>],
     generation: u64,
-    tx: Sender<Action>,
+    tx: Sender<AppEvent>,
     cancelled: &AtomicBool,
 ) -> (String, bool) {
     if commands.is_empty() {
@@ -180,21 +180,21 @@ fn execute_commands_streaming(
 }
 
 pub(super) fn send_command_output(
-    tx: &Sender<Action>,
+    tx: &Sender<AppEvent>,
     generation: u64,
     output: String,
     cancelled: &AtomicBool,
 ) -> bool {
-    let mut action = Action::CommandOutput { generation, output };
+    let mut event = AppEvent::Background(TaskResult::CommandOutput { generation, output });
     loop {
         if cancelled.load(Ordering::Relaxed) {
             return false;
         }
-        match tx.try_send(action) {
+        match tx.try_send(event) {
             Ok(()) => return true,
             Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => return false,
             Err(tokio::sync::mpsc::error::TrySendError::Full(pending)) => {
-                action = pending;
+                event = pending;
                 std::thread::sleep(Duration::from_millis(10));
             }
         }

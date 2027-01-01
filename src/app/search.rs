@@ -1,5 +1,5 @@
 use super::AppState;
-use crate::action::Action;
+use crate::action::AppEvent;
 use crate::backend::sessions::Session;
 use crate::config::DisplayMode;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -108,7 +108,7 @@ impl AppState {
         self.active_sessions = Some(ActiveSessions { selected });
     }
 
-    pub(super) fn handle_active_sessions_key(&mut self, key: KeyEvent, tx: Sender<Action>) {
+    pub(super) fn handle_active_sessions_key(&mut self, key: KeyEvent, tx: Sender<AppEvent>) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if key.code == KeyCode::Esc
             || key.code == KeyCode::Char('q')
@@ -156,7 +156,7 @@ impl AppState {
         }
     }
 
-    pub(super) fn handle_fuzzy_key(&mut self, key: KeyEvent, tx: Sender<Action>) {
+    pub(super) fn handle_fuzzy_key(&mut self, key: KeyEvent, tx: Sender<AppEvent>) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let count = self.fuzzy_results().len();
         let Some(search) = self.fuzzy.as_mut() else { return };
@@ -204,7 +204,7 @@ impl AppState {
     }
 
     /// Selects a project, expanding its ancestors so it is visible in the tree.
-    fn select_path(&mut self, path: PathBuf, tx: Sender<Action>) {
+    fn select_path(&mut self, path: PathBuf, tx: Sender<AppEvent>) {
         for ancestor in path.ancestors().skip(1).take_while(|a| a.starts_with(&self.tree.home)) {
             self.tree.expanded.insert(ancestor.to_path_buf());
         }
