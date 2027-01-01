@@ -163,6 +163,7 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
+ "sha2",
  "shell-words",
  "thiserror 2.0.20",
  "tokio",

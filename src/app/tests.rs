@@ -45,12 +45,14 @@ async fn active_sessions_popup_lists_running_projects_and_selects_one() {
     state.tree.selected = repository.clone();
     state.sessions.items = vec![
         Session {
+            id: "$1".into(),
             name: Session::name_for_path(&repository),
             attached_clients: 0,
             working_directory: repository.clone(),
             windows: vec![],
         },
         Session {
+            id: "$1".into(),
             name: Session::name_for_path(&project),
             attached_clients: 2,
             working_directory: project.clone(),
@@ -65,6 +67,7 @@ async fn active_sessions_popup_lists_running_projects_and_selects_one() {
             }],
         },
         Session {
+            id: "$1".into(),
             name: "unrelated".into(),
             attached_clients: 1,
             working_directory: PathBuf::from("/tmp/other"),
@@ -101,6 +104,7 @@ fn window_shortcut_preserves_tmux_indices_and_cancels_on_navigation() {
         None,
     );
     state.sessions.items.push(Session {
+        id: "$1".into(),
         name: Session::name_for_path(&state.tree.selected),
         attached_clients: 0,
         working_directory: state.tree.selected.clone(),
@@ -478,7 +482,7 @@ fn confirmation_blocks_navigation_and_stops_the_original_session() {
     let executable = temp.join("tmux");
     fs::write(
         &executable,
-        "#!/bin/sh\nif [ \"$1\" = kill-session ]; then printf '%s' \"$3\" > \"$0.stopped\"; fi\n",
+        "#!/bin/sh\nif [ \"$1\" = list-sessions ]; then cat \"$0.list\"; fi\nif [ \"$1\" = kill-session ]; then printf '%s' \"$3\" > \"$0.stopped\"; fi\n",
     )
     .unwrap();
     fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
@@ -491,11 +495,14 @@ fn confirmation_blocks_navigation_and_stops_the_original_session() {
         None,
     );
     state.sessions.items.push(Session {
-        name: "my-repo".into(),
+        id: "$1".into(),
+        name: Session::name_for_path(&state.tree.selected),
         attached_clients: 0,
         working_directory: state.tree.selected.clone(),
         windows: Vec::new(),
     });
+    let name = &state.sessions.items[0].name;
+    fs::write(temp.join("tmux.list"), format!("$1\t{name}\t{name}\t0\t/tmp\n")).unwrap();
     state.request_stop_session();
     let original = state.tree.selected.clone();
     let (tx, _rx) = tokio::sync::mpsc::channel(8);
@@ -504,12 +511,16 @@ fn confirmation_blocks_navigation_and_stops_the_original_session() {
     assert_eq!(state.tree.selected, original);
     assert_eq!(
         state.sessions.confirmation,
-        Some(Confirmation::StopSession { name: "my-repo".into(), path: original })
+        Some(Confirmation::StopSession {
+            name: Session::name_for_path(&original),
+            id: "$1".into(),
+            path: original
+        })
     );
     // A background refresh may change selection even while the prompt is open.
     state.tree.selected = project;
     state.handle_confirmation_action(Action::Confirm, tx);
-    assert_eq!(fs::read_to_string(temp.join("tmux.stopped")).unwrap(), "my-repo");
+    assert_eq!(fs::read_to_string(temp.join("tmux.stopped")).unwrap(), "$1");
     assert!(state.sessions.confirmation.is_none());
     fs::remove_dir_all(temp).unwrap();
 }
@@ -623,6 +634,7 @@ fn enter_does_not_open_a_session_that_is_still_starting() {
     );
     state.tree.selected = repository.clone();
     state.sessions.items.push(Session {
+        id: "$1".into(),
         name: Session::name_for_path(&repository),
         attached_clients: 0,
         working_directory: repository.clone(),
@@ -654,6 +666,7 @@ fn finished_start_reports_window_failures_and_then_counts_as_started() {
     );
     let name = Session::name_for_path(&repository);
     state.sessions.items.push(Session {
+        id: "$1".into(),
         name: name.clone(),
         attached_clients: 0,
         working_directory: repository.clone(),
@@ -703,7 +716,7 @@ async fn opening_a_project_stays_starting_until_every_window_is_attempted() {
     fs::write(
             &executable,
             format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{log}'\ncase \"$1\" in\nlist-sessions) printf '{name}\\t0\\t{project}\\n' ;;\nlist-windows) printf '{name}\\t0\\t@1\\t1\\t1\\tnvim\\teditor\\t{project}\\n' ;;\n*)\n  window=\n  prev=\n  for arg in \"$@\"; do\n    if [ \"$prev\" = -n ]; then window=\"$arg\"; fi\n    prev=\"$arg\"\n  done\n  if [ \"$window\" = agent ]; then echo agent failed >&2; exit 1; fi\n  ;;\nesac\n",
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{log}'\ncase \"$1\" in\nnew-session) echo '$1' ;;\nlist-sessions) printf '$1\\t{name}\\t{name}\\t0\\t{project}\\n' ;;\nset-option) : ;;\nlist-windows) printf '{name}\\t0\\t@1\\t1\\t1\\tnvim\\teditor\\t{project}\\n' ;;\n*)\n  window=\n  prev=\n  for arg in \"$@\"; do\n    if [ \"$prev\" = -n ]; then window=\"$arg\"; fi\n    prev=\"$arg\"\n  done\n  if [ \"$window\" = agent ]; then echo agent failed >&2; exit 1; fi\n  ;;\nesac\n",
                 log = log.display(),
                 name = name,
                 project = project.display(),

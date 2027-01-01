@@ -21,7 +21,7 @@ pub struct Sessions {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Confirmation {
-    StopSession { name: String, path: PathBuf },
+    StopSession { name: String, id: String, path: PathBuf },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,10 +119,11 @@ impl AppState {
             self.status = format!("No window {index} in {}", session.name);
             return;
         };
-        self.status = match self.sessions.backend.switch_to_window(&session.name, &window.id) {
-            Ok(()) => format!("Switched to {}:{index} ({})", session.name, window.name),
-            Err(error) => error.to_string(),
-        };
+        self.status =
+            match self.sessions.backend.switch_to(&session.name, &session.id, Some(&window.id)) {
+                Ok(()) => format!("Switched to {}:{index} ({})", session.name, window.name),
+                Err(error) => error.to_string(),
+            };
         self.refresh_sessions();
     }
 
@@ -147,15 +148,16 @@ impl AppState {
         if self.sessions.work.contains_key(&self.tree.selected) {
             return;
         }
-        let running = self.sessions.items.iter().any(|session| session.name == name);
-        if switch && running {
-            self.status = match self.sessions.backend.switch_to(&name) {
+        let running = self.sessions.items.iter().find(|session| session.name == name);
+        if switch && let Some(session) = running {
+            self.status = match self.sessions.backend.switch_to(&name, &session.id, None) {
                 Ok(()) => format!("Switched to {name}"),
                 Err(error) => error.to_string(),
             };
             self.refresh_sessions();
             return;
         }
+        let running = running.is_some();
         let work = if switch {
             SessionWork::Open
         } else if running {
@@ -207,9 +209,10 @@ impl AppState {
             }
         };
         self.refresh_sessions();
-        let session_exists = self.sessions.items.iter().any(|session| session.name == created.name);
-        let switched = if switch && session_exists {
-            let switched = self.sessions.backend.switch_to(&created.name);
+        let session = self.sessions.items.iter().find(|session| session.name == created.name);
+        let session_exists = session.is_some();
+        let switched = if switch && let Some(session) = session {
+            let switched = self.sessions.backend.switch_to(&created.name, &session.id, None);
             self.refresh_sessions();
             Some(switched)
         } else {
@@ -237,11 +240,12 @@ impl AppState {
         if self.sessions.work.contains_key(&self.tree.selected) {
             return;
         }
-        if let Some(name) = self.selected_session_name()
-            && self.sessions.items.iter().any(|session| session.name == name)
-        {
-            self.sessions.confirmation =
-                Some(Confirmation::StopSession { name, path: self.tree.selected.clone() });
+        if let Some(session) = self.selected_session() {
+            self.sessions.confirmation = Some(Confirmation::StopSession {
+                name: session.name.clone(),
+                id: session.id.clone(),
+                path: self.tree.selected.clone(),
+            });
             self.status = "Stop session? y/n".into();
         }
     }
@@ -249,10 +253,10 @@ impl AppState {
     pub(super) fn handle_confirmation_action(&mut self, action: Action, tx: Sender<Action>) {
         match action {
             Action::Confirm => {
-                if let Some(Confirmation::StopSession { name, .. }) =
+                if let Some(Confirmation::StopSession { name, id, .. }) =
                     self.sessions.confirmation.take()
                 {
-                    self.stop_session(&name);
+                    self.stop_session(&name, &id);
                 }
             }
             Action::Cancel | Action::Quit => {
@@ -265,8 +269,8 @@ impl AppState {
         }
     }
 
-    fn stop_session(&mut self, name: &str) {
-        match self.sessions.backend.stop(name) {
+    fn stop_session(&mut self, name: &str, id: &str) {
+        match self.sessions.backend.stop(name, id) {
             Ok(()) => {
                 self.refresh_sessions();
                 self.status = format!("Stopped {name}");
