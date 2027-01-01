@@ -32,9 +32,8 @@ pub(super) fn draw(f: &mut ratatui::Frame, area: Rect, version: &Version, status
             Line::from("Enter: switch  c: new window  o0–9: window  s: start/restore  x: stop"),
             Line::from("t: test  l: lint  :: Just  r: refresh  H: hidden"),
             Line::from("/: find  a: sessions  Esc: close popup  q: quit"),
-            Line::from(status),
         ])
-        .block(commands_block(version)),
+        .block(commands_block(version).title_bottom(status)),
         area,
     );
 }

@@ -22,3 +22,7 @@ check:
     @just pre-commit
     @just lint
     @just test
+
+# Drive Canopy in a private tmux server with temporary Git, Cargo, and uv projects
+integration:
+    cargo test --test tmux -- --ignored

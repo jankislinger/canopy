@@ -55,3 +55,12 @@ jobs:
 
       - name: Test
         run: cargo test --all-targets
+
+      - uses: astral-sh/setup-uv@v6
+
+      - name: Test Canopy in tmux
+        timeout-minutes: 5
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y tmux
+          cargo test --test tmux -- --ignored
